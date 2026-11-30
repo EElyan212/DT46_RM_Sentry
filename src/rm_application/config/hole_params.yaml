@@ -7,12 +7,10 @@ hole_detector:
     hole_y_min: 1.41
     hole_y_max: 2.5
 
-    path_timeout: 15.0      # 路径超时时间（导航重规划间隔较大时避免误判超时）
     inside_debounce_time: 1.0  # 进出洞判定去抖时间，防止洞口边界抖动
     publish_rate: 10.0      # 判定频率
     map_frame: map
     robot_frame: base_footprint
-    plan_topic: /plan
     status_topic: /hole/status
 
 hole_behavior:

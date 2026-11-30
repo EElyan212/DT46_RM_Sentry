@@ -3,7 +3,6 @@ import math
 from rm_application.hole_geometry import (
     cumulative_lengths,
     first_entry_arc_length,
-    path_intersects_rect,
     point_in_rect,
     project_robot_on_path,
     segment_rect_entry,
@@ -113,10 +112,3 @@ def test_first_entry_returns_none_when_missing_rect():
     points = [(0.0, 0.0), (0.5, 0.5)]
     cumulative = cumulative_lengths(points)
     assert first_entry_arc_length(points, cumulative, RECT) is None
-
-
-def test_path_intersects_rect():
-    assert path_intersects_rect([(0.0, 0.0), (3.0, 3.0)], RECT)
-    assert path_intersects_rect([(1.5, 1.5)], RECT)
-    assert not path_intersects_rect([(0.0, 0.0), (0.5, 0.5)], RECT)
-    assert not path_intersects_rect([], RECT)

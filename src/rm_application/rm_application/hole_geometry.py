@@ -1,6 +1,8 @@
 """
-单纯的几何计算，负责计算路径与矩形是怎么相交的，被hole_detector.py调用
+纯几何计算工具：点/线段与洞矩形的相交判断。
 
+hole_detector 只使用 point_in_rect 判断机器人是否在洞内，
+其余函数仅由离线测试使用。
 """
 
 import math
@@ -158,28 +160,6 @@ def project_robot_on_path(
     return best[1], best[2], best[3]
 
 
-def path_intersects_rect(points, rect):
-    """判断一条折线是否与洞矩形有交集。
-
-    只回答“路径是否经过洞”，不计算入口弧长或距离，
-    供 hole_detector 生成 HoleStatus.path_intersects。
-    """
-    if not points:
-        return False
-
-    x_min, x_max, y_min, y_max = rect
-
-    if len(points) == 1:
-        x, y = points[0]
-        return point_in_rect(x, y, x_min, x_max, y_min, y_max)
-
-    for i in range(len(points) - 1):
-        if segment_rect_interval(points[i], points[i + 1], rect) is not None:
-            return True
-
-    return False
-
-
 def first_entry_arc_length(points, cumulative, rect):
     if not points or not cumulative:
         return None
@@ -202,28 +182,3 @@ def first_entry_arc_length(points, cumulative, rect):
         return cumulative[i] + t_enter * segment_length
 
     return None
-
-
-def first_entry_y_sign(points, rect):
-    """返回路径第一次进入洞矩形时的 +y/-y 方向符号。
-
-    +1 表示路径沿 +y 方向进洞，-1 表示沿 -y，0 表示无法判断。
-    只用于 HoleStatus.entry_y_sign 的展示，过洞节点判断进入方向时
-    不再依赖该字段，而是直接用 TF 位姿与洞矩形按 y 轴判断。
-    """
-    if not points or len(points) < 2:
-        return 0
-
-    for i in range(len(points) - 1):
-        interval = segment_rect_interval(points[i], points[i + 1], rect)
-        if interval is None:
-            continue
-
-        dy = points[i + 1][1] - points[i][1]
-        if dy > _EPS:
-            return 1
-        if dy < -_EPS:
-            return -1
-        return 0
-
-    return 0
