@@ -15,9 +15,10 @@ serial_node:
         hole_gate_enabled: true
         hole_block_topic: "/hole/block"
         hole_block_timeout: 1.0   # /hole/block 超时后自动恢复底盘输出
-        axis_align_cmd_topic: "/axis_align/cmd_vel"
-        axis_align_active_topic: "/axis_align/active"
-        axis_align_cmd_timeout: 0.5
+        # 过洞云台指令：hole_behavior 发布，serial_node 写入 Senddata.cliss_mode
+        cliss_mode_topic: "/gimbal/cliss_mode"
+        # 电控回传的过洞云台状态：serial_node 发布，hole_behavior 等待
+        gimbal_status_topic: "/hole/gimbal_state"
         # mock：使用 RQT 或模拟节点发布 /nav/decision
         # serial：使用串口发布 /nav/decision
         decision_input_mode: "mock"

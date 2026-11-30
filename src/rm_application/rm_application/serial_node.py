@@ -19,6 +19,7 @@ from rm_interfaces.msg import (
     ArmorHit,
     Decision,
     GimbalControl,
+    HoleGimbalStatus,
     OdoMsg,
     Senddata,
     SerialDebug,
@@ -84,24 +85,12 @@ class SerialNode(Node):
         self.sub_hole_block = self.create_subscription(
             Bool, self.hole_block_topic, self.hole_block_callback, 10
         )
-        # axis_align 速度与接管状态
-        self.sub_axis_cmd = self.create_subscription(
-            Twist,
-            self.axis_align_cmd_topic,
-            self.axis_align_cmd_callback,
+        # 过洞云台指令：hole_behavior -> serial_node -> 电控
+        self.sub_cliss_mode = self.create_subscription(
+            Int32,
+            self.cliss_mode_topic,
+            self.cliss_mode_callback,
             10,
-        )
-        active_qos = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=1,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        self.sub_axis_active = self.create_subscription(
-            Bool,
-            self.axis_align_active_topic,
-            self.axis_align_active_callback,
-            active_qos,
         )
         # 创建发布者 2: IMU 数据
         self.pub_uart_receive_imu = self.create_publisher(
@@ -116,6 +105,13 @@ class SerialNode(Node):
         self.pub_serial_debug_publisher = self.create_publisher(
             SerialDebug,
             "/serial/debug",
+            10,
+        )
+        # 电控回传的过洞云台状态（0/1），供 hole_behavior 等待。
+        # 注意：串口协议暂未包含该字段，当前只预留发布接口。
+        self.pub_hole_gimbal_status = self.create_publisher(
+            HoleGimbalStatus,
+            self.gimbal_status_topic,
             10,
         )
 
@@ -167,9 +163,8 @@ class SerialNode(Node):
                 ("hole_gate_enabled", True),
                 ("hole_block_topic", "/hole/block"),
                 ("hole_block_timeout", 1.0),  # /hole/block 超时后自动恢复输出
-                ("axis_align_cmd_topic", "/axis_align/cmd_vel"),
-                ("axis_align_active_topic", "/axis_align/active"),
-                ("axis_align_cmd_timeout", 0.5),
+                ("cliss_mode_topic", "/gimbal/cliss_mode"),
+                ("gimbal_status_topic", "/hole/gimbal_state"),
                 ("decision_input_mode", "mock"),
             ],
         )
@@ -189,19 +184,13 @@ class SerialNode(Node):
         self.hole_gate_enabled = self.get_parameter("hole_gate_enabled").value
         self.hole_block_topic = self.get_parameter("hole_block_topic").value
         self.hole_block_timeout = float(self.get_parameter("hole_block_timeout").value)
-        self.axis_align_cmd_topic = self.get_parameter("axis_align_cmd_topic").value
-        self.axis_align_active_topic = self.get_parameter(
-            "axis_align_active_topic"
+        self.cliss_mode_topic = self.get_parameter("cliss_mode_topic").value
+        self.gimbal_status_topic = self.get_parameter(
+            "gimbal_status_topic"
         ).value
-        self.axis_align_cmd_timeout = float(
-            self.get_parameter("axis_align_cmd_timeout").value
-        )
         self.hole_blocked = False
         self.last_hole_block_time = None
         self.nav_cmd = (0.0, 0.0)
-        self.axis_cmd = (0.0, 0.0)
-        self.last_axis_cmd_time = None
-        self.axis_align_active = False
         self.decision_input_mode = (
             str(self.get_parameter("decision_input_mode").value).strip().lower()
         )
@@ -235,15 +224,23 @@ class SerialNode(Node):
     def cmd_vel_callback(self, msg):
         self.nav_cmd = (float(msg.linear.x), float(msg.linear.y))
 
-    def axis_align_cmd_callback(self, msg):
-        self.axis_cmd = (float(msg.linear.x), float(msg.linear.y))
-        self.last_axis_cmd_time = time.monotonic()
+    def cliss_mode_callback(self, msg):
+        with self.lock:
+            self.send_datas.cliss_mode = int(msg.data)
 
-    def axis_align_active_callback(self, msg):
-        self.axis_align_active = bool(msg.data)
-        if not self.axis_align_active:
-            self.axis_cmd = (0.0, 0.0)
-            self.last_axis_cmd_time = None
+    def publish_gimbal_status(self, state):
+        """发布电控回传的过洞云台状态（0=入洞姿态，1=正常姿态）。
+
+        串口协议目前还没有该字段，本方法作为预留接口：
+        协议确定后，在 receive_data() 中解析出状态字节，
+        再调用 publish_gimbal_status(state) 即可，过洞节点无需改动。
+        """
+        msg = HoleGimbalStatus()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "serial_receive_frame"
+        msg.valid = True
+        msg.state = int(state) & 0xFF
+        self.pub_hole_gimbal_status.publish(msg)
 
     def gimbal_mode_callback(self, msg):
         with self.lock:
@@ -346,6 +343,11 @@ class SerialNode(Node):
                     "<BBBfffffHHHHHBBfBBBBff",
                     data_payload,
                 )
+
+                # TODO(过洞云台状态): 当前 53 字节帧还没有云台状态字段。
+                # 协议新增后，在这里多解出一个 state（0/1），然后调用
+                # self.publish_gimbal_status(state) 发布到 /hole/gimbal_state，
+                # hole_behavior 会等待该状态完成入洞/出洞流程。
 
                 # 6.1 发布 IMU 消息
 
@@ -474,23 +476,19 @@ class SerialNode(Node):
                     hole_blocked = False
                     self.hole_blocked = False
 
-            axis_fresh = (
-                self.last_axis_cmd_time is not None
-                and time.monotonic() - self.last_axis_cmd_time
-                <= self.axis_align_cmd_timeout
-            )
-            if self.axis_align_active and axis_fresh:
-                linear_velocity_x, linear_velocity_y = self.axis_cmd
-            elif self.axis_align_active:
-                # 已接管但暂无新指令：安全停等，避免 nav2 抢速
-                linear_velocity_x = 0.0
-                linear_velocity_y = 0.0
-            else:
-                linear_velocity_x, linear_velocity_y = self.nav_cmd
+            # 底盘速度唯一来源是 /cmd_vel：
+            #   - 导航时由 Nav2 发布；
+            #   - 过洞时由 axis_align 发布。
+            # 行为树负责保证两者不同时工作，串口不再做速度来源仲裁。
+            linear_velocity_x, linear_velocity_y = self.nav_cmd
 
+            # /hole/block 只是独立安全门：true 时强制线速度为 0。
             if self.hole_gate_enabled and hole_blocked:
                 linear_velocity_x = 0.0
                 linear_velocity_y = 0.0
+
+            linear_velocity_x = - linear_velocity_x  # 反向，符合底盘坐标系
+            linear_velocity_y = - linear_velocity_y  # 反向，符合底盘坐标系
             # 数据打包
             # 帧头，帧尾赋值
             # self.send_datas.header = b'\xA5'

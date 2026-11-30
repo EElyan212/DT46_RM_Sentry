@@ -1,3 +1,17 @@
+"""轴对齐 / 过洞驱动节点。
+
+职责（只做底盘速度生成，不再判断“是否已经穿完洞”）：
+  1. CROSS 模式：先横向对齐中心线，对齐稳定后沿进入方向持续前进；
+  2. RETREAT 模式：沿进入方向的反方向后退，同时做有限幅度的横向纠偏；
+  3. 收到 /axis_align/enable=false 立即停止并发布零速度。
+
+是否出洞、何时停止由 hole_behavior 根据 /hole/status 判断，
+hole_behavior 会先置 /hole/block=true 再关闭本节点。
+
+本节点直接发布 /cmd_vel（cmd_vel_topic），串口节点只订阅 /cmd_vel，
+因此同一时刻必须保证只有 Nav2 或 axis_align 其中一方在发布速度。
+"""
+
 import math
 import time
 
@@ -11,8 +25,7 @@ from rclpy.qos import (
     ReliabilityPolicy,
 )
 from rclpy.time import Duration, Time
-from rm_interfaces.msg import HoleStatus
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Int32, String
 from tf2_ros import Buffer, TransformListener
 
 from rm_application.axis_align.centerline_math import (
@@ -22,6 +35,11 @@ from rm_application.axis_align.centerline_math import (
     signed_distance_to_line,
     slew_limit,
 )
+
+
+MODE_NONE = 0
+MODE_CROSS = 1
+MODE_RETREAT = 2
 
 
 class AxisAlignNode(Node):
@@ -34,9 +52,13 @@ class AxisAlignNode(Node):
         self.declare_parameter("cmd_vel_topic", "/cmd_vel")
         self.declare_parameter("aligned_topic", "/axis_align/aligned")
         self.declare_parameter("enable_topic", "/axis_align/enable")
+        self.declare_parameter("mode_topic", "/axis_align/mode")
+        self.declare_parameter(
+            "entry_direction_topic", "/axis_align/entry_direction"
+        )
+        self.declare_parameter("fault_topic", "/axis_align/fault")
         self.declare_parameter("start_enabled", False)
-        self.declare_parameter("active_topic", "/axis_align/active")
-        self.declare_parameter("hole_status_topic", "/hole/status")
+        self.declare_parameter("command_grace_time", 0.5)
 
         self.declare_parameter("centerline_point", [0.0, 0.0])
         self.declare_parameter("centerline_yaw", 0.0)
@@ -51,11 +73,12 @@ class AxisAlignNode(Node):
 
         self.declare_parameter("pass_enable", False)
         self.declare_parameter("pass_speed", 0.05)
-        self.declare_parameter("pass_distance", 2.0)
         self.declare_parameter("pass_max_lat_error", 0.15)
         self.declare_parameter("pass_use_centerline_yaw", True)
-        self.declare_parameter("pass_y_direction", -1)
         self.declare_parameter("pass_hold_lateral", True)
+
+        self.declare_parameter("retreat_speed", 0.10)
+        self.declare_parameter("retreat_max_lat_error", 0.10)
 
         self.map_frame = self.get_parameter("map_frame").value
         self.base_frame = self.get_parameter("base_frame").value
@@ -65,16 +88,17 @@ class AxisAlignNode(Node):
         self.cmd_vel_topic = self.get_parameter("cmd_vel_topic").value
         self.aligned_topic = self.get_parameter("aligned_topic").value
         self.enable_topic = self.get_parameter("enable_topic").value
-        self.active_topic = self.get_parameter("active_topic").value
-        self.hole_status_topic = self.get_parameter(
-            "hole_status_topic"
+        self.mode_topic = self.get_parameter("mode_topic").value
+        self.entry_direction_topic = self.get_parameter(
+            "entry_direction_topic"
         ).value
+        self.fault_topic = self.get_parameter("fault_topic").value
         self.start_enabled = bool(
             self.get_parameter("start_enabled").value
         )
-        self.enabled = False
-        self.entry_y_sign = 0
-        self.pass_sign = 0
+        self.command_grace_time = max(
+            float(self.get_parameter("command_grace_time").value), 0.0
+        )
 
         point = list(self.get_parameter("centerline_point").value)
         if len(point) != 2:
@@ -113,32 +137,20 @@ class AxisAlignNode(Node):
         self.pass_speed = max(
             float(self.get_parameter("pass_speed").value), 0.0
         )
-        self.pass_distance = max(
-            float(self.get_parameter("pass_distance").value), 0.0
-        )
         self.pass_max_lat_error = max(
             float(self.get_parameter("pass_max_lat_error").value), 0.0
         )
         self.pass_use_centerline_yaw = bool(
             self.get_parameter("pass_use_centerline_yaw").value
         )
-        self.pass_y_direction = (
-            1
-            if int(self.get_parameter("pass_y_direction").value) >= 0
-            else -1
-        )
-        if self.pass_use_centerline_yaw:
-            self.pass_yaw = self.centerline_yaw
-        else:
-            self.pass_yaw = None
         self.pass_hold_lateral = bool(
             self.get_parameter("pass_hold_lateral").value
         )
-
-        self.pass_direction = (
-            (math.cos(self.pass_yaw), math.sin(self.pass_yaw))
-            if self.pass_yaw is not None
-            else None
+        self.retreat_speed = max(
+            float(self.get_parameter("retreat_speed").value), 0.0
+        )
+        self.retreat_max_lat_error = max(
+            float(self.get_parameter("retreat_max_lat_error").value), 0.0
         )
 
         self.tf_buffer = Buffer()
@@ -159,19 +171,32 @@ class AxisAlignNode(Node):
         )
         self.aligned_publisher.publish(Bool(data=False))
 
-        self.active_publisher = self.create_publisher(
-            Bool, self.active_topic, aligned_qos
+        # 模式和方向由 hole_behavior 下发，使用 TRANSIENT_LOCAL，
+        # 保证即使 enable 先到，本节点也能拿到最近一次的模式/方向。
+        command_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-        self.active_publisher.publish(Bool(data=False))
+        self.fault_publisher = self.create_publisher(
+            String, self.fault_topic, 10
+        )
 
         self.create_subscription(
             Bool, self.enable_topic, self.enable_callback, 10
         )
         self.create_subscription(
-            HoleStatus,
-            self.hole_status_topic,
-            self.hole_status_callback,
-            10,
+            Int32,
+            self.mode_topic,
+            self.mode_callback,
+            command_qos,
+        )
+        self.create_subscription(
+            Int32,
+            self.entry_direction_topic,
+            self.entry_direction_callback,
+            command_qos,
         )
 
         self.last_control_time = time.monotonic()
@@ -181,33 +206,42 @@ class AxisAlignNode(Node):
         self.aligned = False
         self.last_tf_warn_time = 0.0
         self.mode = "ALIGN"
-        self.pass_start = None
+        self.pass_direction = None
+
+        self.enabled = False
+        self.pending_enable = False
+        self.pending_since = None
+        self.mode_request = MODE_NONE
+        self.entry_direction = 0
 
         self.timer = self.create_timer(
             1.0 / self.control_rate, self.control_loop
         )
 
         if self.start_enabled:
-            self.start_align()
+            self.pending_enable = True
+            self.pending_since = time.monotonic()
 
         self.get_logger().info(
             "axis_align_node started: "
             f"point=({self.centerline_point[0]:.3f}, "
             f"{self.centerline_point[1]:.3f}), "
             f"yaw={self.centerline_yaw:.3f} rad, "
-            f"pass_enable={self.pass_enable}, "
             f"pass_speed={self.pass_speed:.3f} m/s, "
-            f"pass_distance={self.pass_distance:.3f} m, "
-            f"pass_use_centerline_yaw={self.pass_use_centerline_yaw}, "
-            f"pass_hold_lateral={self.pass_hold_lateral}"
+            f"retreat_speed={self.retreat_speed:.3f} m/s, "
+            f"cmd_vel={self.cmd_vel_topic}"
         )
 
+    # ------------------------------------------------------------------
+    # 控制主循环
+    # ------------------------------------------------------------------
     def control_loop(self):
         now = time.monotonic()
         dt = max(now - self.last_control_time, 1e-3)
         self.last_control_time = now
 
         if not self.enabled:
+            self.try_start(now)
             return
 
         robot_pose = self.get_robot_pose()
@@ -228,14 +262,12 @@ class AxisAlignNode(Node):
             self.command_velocity(0.0, 0.0, dt)
             return
 
+        if self.mode == "RETREAT":
+            self.update_retreat(robot_yaw, error, dt)
+            return
+
         if self.mode == "PASS":
-            self.update_pass(
-                robot_x,
-                robot_y,
-                robot_yaw,
-                error,
-                dt,
-            )
+            self.update_pass(robot_yaw, error, dt)
             return
 
         if abs(error) <= self.deadband_lat:
@@ -246,7 +278,7 @@ class AxisAlignNode(Node):
                 self.set_aligned(True)
 
                 if self.should_start_pass():
-                    self.start_pass(robot_x, robot_y)
+                    self.start_pass()
                     self.command_velocity(0.0, 0.0, dt)
                     return
 
@@ -261,6 +293,30 @@ class AxisAlignNode(Node):
             robot_yaw,
         )
         self.command_velocity(vx_base, vy_base, dt)
+
+    def try_start(self, now):
+        if not self.pending_enable:
+            return
+
+        if self.pending_since is None:
+            self.pending_since = now
+
+        if not self.command_ready():
+            if now - self.pending_since > self.command_grace_time:
+                if self.entry_direction not in (-1, 1):
+                    self.report_fault("INVALID_DIRECTION")
+                else:
+                    self.report_fault("INVALID_MODE")
+                self.pending_enable = False
+                self.pending_since = None
+            return
+
+        self.start_align()
+
+    def command_ready(self):
+        if self.entry_direction not in (-1, 1):
+            return False
+        return self.mode_request in (MODE_CROSS, MODE_RETREAT)
 
     def compute_lateral_command(self, error, robot_yaw):
         v_n = lateral_velocity(
@@ -279,67 +335,35 @@ class AxisAlignNode(Node):
 
         return map_velocity_to_base(vx_map, vy_map, robot_yaw)
 
+    # ------------------------------------------------------------------
+    # CROSS：对齐后持续前进，不再自己判断走了多远
+    # ------------------------------------------------------------------
     def should_start_pass(self):
-        return (
-            self.pass_enable
-            and self.pass_speed > 0.0
-            and self.pass_distance > 0.0
-        )
+        return self.pass_enable and self.pass_speed > 0.0
 
-    def start_pass(self, robot_x, robot_y):
+    def start_pass(self):
         self.mode = "PASS"
-        self.pass_start = (robot_x, robot_y)
         if self.pass_use_centerline_yaw:
-            self.pass_yaw = self.centerline_yaw
+            pass_yaw = self.centerline_yaw
         else:
-            self.pass_yaw = self.pass_sign * math.pi * 0.5
+            pass_yaw = self.entry_direction * math.pi * 0.5
         self.pass_direction = (
-            math.cos(self.pass_yaw),
-            math.sin(self.pass_yaw),
+            math.cos(pass_yaw),
+            math.sin(pass_yaw),
         )
         self.get_logger().info(
             "centerline pass started: "
-            f"sign={self.pass_sign}, "
-            f"yaw={self.pass_yaw:.3f} rad, "
-            f"speed={self.pass_speed:.3f} m/s, "
-            f"distance={self.pass_distance:.3f} m"
+            f"entry_direction={self.entry_direction}, "
+            f"yaw={pass_yaw:.3f} rad, "
+            f"speed={self.pass_speed:.3f} m/s"
         )
 
-    def update_pass(
-        self,
-        robot_x,
-        robot_y,
-        robot_yaw,
-        error,
-        dt,
-    ):
-        dx = robot_x - self.pass_start[0]
-        dy = robot_y - self.pass_start[1]
-
-        progress = (
-            dx * self.pass_direction[0]
-            + dy * self.pass_direction[1]
-        )
-
-        if progress >= self.pass_distance:
-            self.mode = "DONE"
-            self.stop()
-            self.get_logger().info("centerline pass complete")
-            return
-
+    def update_pass(self, robot_yaw, error, dt):
         if (
             self.pass_hold_lateral
             and abs(error) > self.pass_max_lat_error
         ):
-            self.mode = "ALIGN"
-            self.inside_deadband_since = None
-            self.set_aligned(False)
-            self.stop()
-            self.get_logger().warn(
-                "centerline pass aborted: "
-                f"lateral error {error:.3f} m "
-                f"exceeds {self.pass_max_lat_error:.3f} m"
-            )
+            self.abort_with_fault("LATERAL_ERROR")
             return
 
         if self.pass_hold_lateral:
@@ -361,6 +385,40 @@ class AxisAlignNode(Node):
             vx_lat + vx_fwd,
             vy_lat + vy_fwd,
             dt,
+        )
+
+    # ------------------------------------------------------------------
+    # RETREAT：沿进入方向的反方向后退
+    # ------------------------------------------------------------------
+    def update_retreat(self, robot_yaw, error, dt):
+        if abs(error) > self.retreat_max_lat_error:
+            self.abort_with_fault("LATERAL_ERROR")
+            return
+
+        vx_lat, vy_lat = self.compute_lateral_command(error, robot_yaw)
+
+        # 进入方向 +y 时向 -y 后退，进入方向 -y 时向 +y 后退
+        retreat_map_y = -float(self.entry_direction) * self.retreat_speed
+        vx_fwd, vy_fwd = map_velocity_to_base(
+            0.0,
+            retreat_map_y,
+            robot_yaw,
+        )
+
+        self.command_velocity(
+            vx_lat + vx_fwd,
+            vy_lat + vy_fwd,
+            dt,
+        )
+
+    def abort_with_fault(self, reason):
+        self.mode = "DONE"
+        self.inside_deadband_since = None
+        self.stop()
+        self.set_aligned(False)
+        self.report_fault(reason)
+        self.get_logger().warn(
+            f"axis_align aborted: {reason}"
         )
 
     def get_robot_pose(self):
@@ -406,58 +464,67 @@ class AxisAlignNode(Node):
         self.last_vx = vx
         self.last_vy = vy
 
+    # ------------------------------------------------------------------
+    # 订阅回调
+    # ------------------------------------------------------------------
     def enable_callback(self, msg):
         if msg.data:
-            self.start_align()
+            if not self.pending_enable:
+                self.pending_enable = True
+                self.pending_since = time.monotonic()
         else:
+            self.pending_enable = False
+            self.pending_since = None
             self.stop_align()
 
-    def hole_status_callback(self, msg):
-        self.entry_y_sign = int(msg.entry_y_sign)
+    def mode_callback(self, msg):
+        self.mode_request = int(msg.data)
 
-    def publish_active(self, active):
-        self.active_publisher.publish(Bool(data=bool(active)))
+    def entry_direction_callback(self, msg):
+        self.entry_direction = int(msg.data)
 
+    def report_fault(self, reason):
+        self.fault_publisher.publish(String(data=str(reason)))
+
+    # ------------------------------------------------------------------
+    # 启停
+    # ------------------------------------------------------------------
     def start_align(self):
         if self.enabled:
             return
 
-        if (
-            not self.pass_use_centerline_yaw
-            and self.entry_y_sign not in (-1, 1)
-        ):
-            self.get_logger().error(
-                "拒绝启动 axis_align：入洞方向未知 "
-                f"(entry_y_sign={self.entry_y_sign})",
-                throttle_duration_sec=2.0,
-            )
-            self.publish_active(False)
-            return
-
         self.enabled = True
-        self.pass_sign = self.entry_y_sign
+        self.pending_enable = True
         self.mode = "ALIGN"
         self.inside_deadband_since = None
-        self.pass_start = None
         self.last_vx = 0.0
         self.last_vy = 0.0
         self.last_control_time = time.monotonic()
         self.set_aligned(False)
-        self.publish_active(True)
-        self.get_logger().info(
-            f"axis_align enabled, pass_sign={self.pass_sign}"
-        )
+        self.report_fault("")
+
+        if self.mode_request == MODE_RETREAT:
+            self.mode = "RETREAT"
+            self.get_logger().info(
+                "axis_align enabled: RETREAT, "
+                f"entry_direction={self.entry_direction}, "
+                f"retreat_speed={self.retreat_speed:.3f} m/s"
+            )
+        else:
+            self.get_logger().info(
+                "axis_align enabled: CROSS, "
+                f"entry_direction={self.entry_direction}"
+            )
 
     def stop_align(self):
         if not self.enabled:
+            self.mode = "ALIGN"
             return
         self.enabled = False
         self.mode = "ALIGN"
         self.inside_deadband_since = None
-        self.pass_start = None
         self.stop()
         self.set_aligned(False)
-        self.publish_active(False)
         self.get_logger().info("axis_align disabled")
 
     def set_aligned(self, aligned):
@@ -492,3 +559,7 @@ def main(args=None):
         node.stop_align()
         node.destroy_node()
         rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

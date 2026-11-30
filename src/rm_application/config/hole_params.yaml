@@ -1,13 +1,12 @@
 hole_detector:
   ros__parameters:
     enabled: true
-    # 隧道的矩形
+    # 隧道的矩形（必须与 hole_behavior 中的同名参数保持一致）
     hole_x_min: -0.5
     hole_x_max: 0.5
     hole_y_min: 1.41
     hole_y_max: 2.5
 
-    pre_stop_distance: 1.0  # 到入口多少距离停下
     path_timeout: 15.0      # 路径超时时间（导航重规划间隔较大时避免误判超时）
     inside_debounce_time: 1.0  # 进出洞判定去抖时间，防止洞口边界抖动
     publish_rate: 10.0      # 判定频率
@@ -18,16 +17,45 @@ hole_detector:
 
 hole_behavior:
   ros__parameters:
+    action_name: /hole/pass
+
     hole_status_topic: /hole/status
     hole_block_topic: /hole/block
-    gimbal_complete_topic: /gimbal/action_complete
-    gimbal_exit_complete_topic: /gimbal/exit_action_complete
+    gimbal_status_topic: /hole/gimbal_state
+    cliss_mode_topic: /gimbal/cliss_mode
+
     axis_align_enable_topic: /axis_align/enable
-    post_exit_distance: 1.0    # 离开出口多少距离停下
-    status_timeout: 1.0
-    block_on_missing_status: true
-    publish_rate: 10.0
-    # 调试用：true 时无需手动发布云台完成话题，等待 gimbal_auto_delay 后自动放行
-    auto_gimbal_complete: True
-    auto_exit_gimbal_complete: True
-    gimbal_auto_delay: 0.0
+    axis_align_mode_topic: /axis_align/mode
+    axis_align_entry_direction_topic: /axis_align/entry_direction
+    axis_align_fault_topic: /axis_align/fault
+
+    map_frame: map
+    robot_frame: base_footprint
+    tf_timeout: 0.2
+
+    # 洞矩形必须与 hole_detector 保持一致：
+    # START 时用 TF 位姿和该矩形按 y 轴判断进入方向，
+    # 出洞时用同一个方向判断是从出口侧还是入口侧出来的。
+    hole_x_min: -0.5
+    hole_x_max: 0.5
+    hole_y_min: 1.41
+    hole_y_max: 2.5
+
+    status_timeout: 1.0              # /hole/status 超时
+    control_rate: 20.0               # 状态机循环频率
+    gimbal_state_timeout: 3.0        # 等待入洞云台状态 state=0 的超时
+    exit_gimbal_state_timeout: 3.0   # 等待出洞云台状态 state=1 的超时
+    entry_timeout: 15.0              # 从使能 axis_align 到进洞的超时
+    retreat_timeout: 20.0            # 后退回入口的超时
+    motion_stall_timeout: 5.0        # 洞内允许的最长静止时间
+    motion_stall_distance: 0.02      # 洞内判定“有位移”的最小距离
+    cancel_wait_timeout: 3.0         # CMD_CANCEL 等待原任务收尾的时间
+
+    # 云台控制指令：0=入洞姿态，1=出洞/正常姿态
+    cliss_mode_entry: 0
+    cliss_mode_exit: 1
+
+    # 调试用：串口云台状态未接入时，按固定延迟模拟 state 回传。
+    # 实车必须保持 false，否则会绕过电控真实状态检查。
+    simulate_gimbal_state: false
+    simulate_gimbal_delay: 1.0

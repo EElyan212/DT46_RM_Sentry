@@ -1,5 +1,11 @@
-# 入洞时手动放行 ros2 topic pub --once /gimbal/action_complete std_msgs/msg/Bool "{data: true}"
-# 出洞时手动放行 ros2 topic pub --once /gimbal/exit_action_complete std_msgs/msg/Bool "{data: true}"
+# 过洞检测节点：只回答“是否在洞里”“路径是否经过洞”“入洞方向”。
+#
+# 距离、接近洞口等判断已经删除：
+#   - 过洞不再因为“接近洞口”自动启动；
+#   - 出洞后也不再累计行驶距离；
+#   - 是否开始过洞完全由行为树调用 /hole/pass Action 决定。
+#
+# 发布 /hole/status，字段定义见 rm_interfaces/msg/HoleStatus.msg。
 
 import math
 
@@ -7,21 +13,19 @@ import rclpy
 from nav_msgs.msg import Path
 from rclpy.node import Node
 from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
     QoSProfile,
     ReliabilityPolicy,
-    HistoryPolicy,
-    DurabilityPolicy,
 )
 from rclpy.time import Time
 from rm_interfaces.msg import HoleStatus
 from tf2_ros import Buffer, TransformListener, TransformException
 
 from rm_application.hole_geometry import (
-    cumulative_lengths,
-    first_entry_arc_length,
     first_entry_y_sign,
+    path_intersects_rect,
     point_in_rect,
-    project_robot_on_path,
 )
 
 
@@ -34,9 +38,8 @@ class HoleDetector(Node):
         self.declare_parameter("hole_x_max", 0.0)
         self.declare_parameter("hole_y_min", 0.0)
         self.declare_parameter("hole_y_max", 0.0)
-        self.declare_parameter("pre_stop_distance", 0.8)   # 到洞口多少距离停下
-        self.declare_parameter("path_timeout", 2.0)        # 在洞口停下的时间
-        self.declare_parameter("inside_debounce_time", 0.5)  # 判定为进出洞状态需要持续满足条件的时间
+        self.declare_parameter("path_timeout", 2.0)
+        self.declare_parameter("inside_debounce_time", 0.5)
         self.declare_parameter("publish_rate", 10.0)
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("robot_frame", "base_footprint")
@@ -48,14 +51,15 @@ class HoleDetector(Node):
         self.x_max = float(self.get_parameter("hole_x_max").value)
         self.y_min = float(self.get_parameter("hole_y_min").value)
         self.y_max = float(self.get_parameter("hole_y_max").value)
-        self.pre_stop_distance = float(
-            self.get_parameter("pre_stop_distance").value
+        self.path_timeout = float(
+            self.get_parameter("path_timeout").value
         )
-        self.path_timeout = float(self.get_parameter("path_timeout").value)
         self.inside_debounce_time = float(
             self.get_parameter("inside_debounce_time").value
         )
-        self.publish_rate = float(self.get_parameter("publish_rate").value)
+        self.publish_rate = float(
+            self.get_parameter("publish_rate").value
+        )
         self.map_frame = self.get_parameter("map_frame").value
         self.robot_frame = self.get_parameter("robot_frame").value
         self.plan_topic = self.get_parameter("plan_topic").value
@@ -81,19 +85,13 @@ class HoleDetector(Node):
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
         self.latest_path = None
-        self.cumulative = []
-        self.entry_arc_length = None
-        self.entry_y_sign = 0
         self.latest_path_time = None
-        self.last_progress_index = 0
-        self.was_inside = False
-        self.exit_distance = None
+        self.path_intersects = False
+        self.entry_y_sign = 0
         self.last_state = None
         self.inside_state = False
         self.inside_candidate = None
         self.inside_candidate_since = None
-        # 出洞后累计位移用 TF 位移计算，避免路径重规划导致进度原点跳变
-        self.last_robot_xy = None
 
         path_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -119,8 +117,7 @@ class HoleDetector(Node):
 
         self.get_logger().info(
             f"hole_detector 已启动，区域=({self.x_min:.2f}, "
-            f"{self.x_max:.2f}, {self.y_min:.2f}, {self.y_max:.2f})，"
-            f"提前停止距离={self.pre_stop_distance:.2f}m"
+            f"{self.x_max:.2f}, {self.y_min:.2f}, {self.y_max:.2f})"
         )
 
     def path_callback(self, msg):
@@ -144,26 +141,15 @@ class HoleDetector(Node):
 
         if not points:
             self.latest_path = None
-            self.cumulative = []
-            self.entry_arc_length = None
-            self.entry_y_sign = 0
             self.latest_path_time = None
+            self.path_intersects = False
+            self.entry_y_sign = 0
             return
 
         self.latest_path = points
-        self.cumulative = cumulative_lengths(points)
-        self.entry_arc_length = first_entry_arc_length(
-            points,
-            self.cumulative,
-            self.rect,
-        )
-        self.entry_y_sign = first_entry_y_sign(
-            points,
-            self.cumulative,
-            self.rect,
-        )
+        self.path_intersects = path_intersects_rect(points, self.rect)
+        self.entry_y_sign = first_entry_y_sign(points, self.rect)
         self.latest_path_time = self.get_clock().now()
-        self.last_progress_index = 0
 
     def timer_callback(self):
         status = HoleStatus()
@@ -172,10 +158,7 @@ class HoleDetector(Node):
         status.enabled = self.enabled
         status.path_valid = False
         status.path_intersects = False
-        status.approaching = False
         status.inside = False
-        status.distance_to_entry = -1.0
-        status.distance_since_exit = -1.0
         status.entry_y_sign = self.entry_y_sign
 
         if not self.enabled:
@@ -189,7 +172,7 @@ class HoleDetector(Node):
                 f"请检查 TF/里程计是否发布",
                 throttle_duration_sec=5.0,
             )
-            self.finalize_status(status, 0.0)
+            self.finalize_status(status)
             return
 
         # 是否在洞内只依赖 TF 与矩形，不依赖全局路径，
@@ -204,21 +187,6 @@ class HoleDetector(Node):
             self.y_max,
         )
         status.inside = self.update_inside(raw_inside)
-        if status.inside:
-            status.path_intersects = True
-            status.distance_to_entry = 0.0
-
-        # 用相邻两帧 TF 位移累计“出洞后行驶距离”，
-        # 不依赖 /plan 进度，重规划/路径超时都不会把它清零。
-        moved = 0.0
-        if self.last_robot_xy is not None:
-            step = math.hypot(
-                robot_x - self.last_robot_xy[0],
-                robot_y - self.last_robot_xy[1],
-            )
-            if step <= 0.5:  # 过滤定位跳变
-                moved = step
-        self.last_robot_xy = (robot_x, robot_y)
 
         if self.latest_path is None or self.latest_path_time is None:
             self.get_logger().info(
@@ -226,7 +194,8 @@ class HoleDetector(Node):
                 f"暂只判断是否在洞内",
                 throttle_duration_sec=5.0,
             )
-            self.finalize_status(status, moved)
+            status.path_intersects = status.inside
+            self.finalize_status(status)
             return
 
         path_age = (
@@ -239,66 +208,23 @@ class HoleDetector(Node):
                 f"暂只判断是否在洞内",
                 throttle_duration_sec=5.0,
             )
-            self.finalize_status(status, moved)
+            status.path_intersects = status.inside
+            self.finalize_status(status)
             return
 
         status.path_valid = True
-
-        robot_progress = None
-        projection = project_robot_on_path(
-            self.latest_path,
-            self.cumulative,
-            robot_position,
-            hint_index=self.last_progress_index,
+        status.path_intersects = bool(
+            self.path_intersects or status.inside
         )
-        if projection is not None:
-            robot_progress, index, _ = projection
-            self.last_progress_index = index
+        self.finalize_status(status)
 
-        if self.entry_arc_length is None:
-            self.get_logger().warn(
-                f"全局路径未与洞矩形 "
-                f"({self.x_min:.2f},{self.x_max:.2f},"
-                f"{self.y_min:.2f},{self.y_max:.2f}) 相交，",
-                throttle_duration_sec=2.0,
-            )
-        elif not status.inside and robot_progress is not None:
-            distance = self.entry_arc_length - robot_progress
-            distance = max(0.0, distance)
-            status.path_intersects = True
-            status.distance_to_entry = distance
-            status.approaching = (
-                distance <= self.pre_stop_distance
-            )
-            self.get_logger().info(
-                f"入口弧长={self.entry_arc_length:.2f}m 当前位置弧长="
-                f"{robot_progress:.2f}m 距入口={distance:.2f}m "
-                f"提前停止距离={self.pre_stop_distance:.2f}m "
-                f"approaching={status.approaching}",
-                throttle_duration_sec=2.0,
-            )
-
-        self.finalize_status(status, moved)
-
-    def finalize_status(self, status, moved):
-        if status.inside:
-            self.exit_distance = None
-            self.was_inside = True
-        else:
-            if self.was_inside:
-                self.exit_distance = 0.0
-
-            if self.exit_distance is not None:
-                self.exit_distance += moved
-                status.distance_since_exit = self.exit_distance
-
-            self.was_inside = False
-
+    def finalize_status(self, status):
         self.log_transition(status)
         self.status_publisher.publish(status)
 
     def update_inside(self, raw_inside):
-        # 只有进出洞状态持续时间满足条件才会更新状态，避免洞口边界处定位抖动导致状态反复跳变。
+        # 只有进出洞状态持续时间满足条件才会更新状态，
+        # 避免洞口边界处定位抖动导致状态反复跳变。
         if raw_inside == self.inside_state:
             self.inside_candidate = None
             self.inside_candidate_since = None
@@ -340,7 +266,6 @@ class HoleDetector(Node):
         current = (
             bool(status.path_valid),
             bool(status.path_intersects),
-            bool(status.approaching),
             bool(status.inside),
         )
 
@@ -348,13 +273,8 @@ class HoleDetector(Node):
         self.last_state = current
 
         if previous is None:
-            if current[3]:
+            if current[2]:
                 self.get_logger().info("机器人已在洞区域内")
-            elif current[2]:
-                self.get_logger().info(
-                    f"全局路径经过洞，距离入口 "
-                    f"{status.distance_to_entry:.2f}m"
-                )
             elif current[1]:
                 self.get_logger().info("全局路径经过洞区域")
             return
@@ -362,18 +282,13 @@ class HoleDetector(Node):
         if previous == current:
             return
 
-        if current[3] and not previous[3]:
+        if current[2] and not previous[2]:
             self.get_logger().info("机器人已进入洞区域")
-        elif previous[3] and not current[3]:
+        elif previous[2] and not current[2]:
             self.get_logger().info("机器人已离开洞区域")
-        elif current[2] and not previous[2]:
-            self.get_logger().info(
-                f"全局路径经过洞，距离入口 "
-                f"{status.distance_to_entry:.2f}m"
-            )
         elif current[1] and not previous[1]:
             self.get_logger().info("全局路径经过洞区域")
-        elif previous[1] and not current[1] and not current[3]:
+        elif previous[1] and not current[1] and not current[2]:
             self.get_logger().info("全局路径已不再经过洞区域")
 
 
