@@ -1,0 +1,39 @@
+axis_align_node:
+  ros__parameters:
+    map_frame: map
+    base_frame: base_footprint
+    control_rate: 20.0
+    # 直接发布 /cmd_vel；串口节点只订阅 /cmd_vel，不再做速度来源仲裁。
+    cmd_vel_topic: /cmd_vel
+    aligned_topic: /axis_align/aligned
+    enable_topic: /axis_align/enable
+    # 1=CROSS（对齐后前进穿洞），2=RETREAT（沿进入方向反方向后退）
+    mode_topic: /axis_align/mode
+    # 进入方向：+1 沿 +y 穿洞，-1 沿 -y 穿洞，由 hole_behavior 下发
+    entry_direction_topic: /axis_align/entry_direction
+    # 异常原因：LATERAL_ERROR / INVALID_DIRECTION / INVALID_MODE
+    fault_topic: /axis_align/fault
+    start_enabled: false
+    command_grace_time: 0.5   # 等待 mode/entry_direction 到达的宽限时间
+
+    centerline_point: [-0.08, 1.847]
+    centerline_yaw: -1.5708
+
+    deadband_lat: 0.08
+    settle_time: 1.0
+    kp_lat: 0.6
+    min_speed: 0.0
+    max_speed: 0.10
+    max_accel: 0.3
+    tf_timeout: 0.2
+
+    # CROSS：横向对齐后按 pass_speed 持续前进，不再自己判断走了多远
+    pass_enable: true
+    pass_speed: 0.20
+    pass_max_lat_error: 0.15
+    pass_use_centerline_yaw: false
+    pass_hold_lateral: false
+
+    # RETREAT：后退速度与允许的横向误差
+    retreat_speed: 0.10
+    retreat_max_lat_error: 0.10
