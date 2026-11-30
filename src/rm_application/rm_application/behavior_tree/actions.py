@@ -70,6 +70,60 @@ class ApplyTacticalMode(BehaviourWithPorts):
         self.set_tactical_mode(candidate)
         return py_trees.common.Status.SUCCESS
 
+# 执行一次完整过洞，正常阶段由过洞模块内部推进
+class PassHole(BehaviourWithPorts):
+    # 通过 Python 回调执行过洞，不使用 XML 数据端口
+    INPUT_PORTS = {}
+    OUTPUT_PORTS = {}
+
+    def __init__(
+        self,
+        name,
+        start_hole_pass,
+        get_hole_result,
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+
+        # 启动过洞和查询执行结果的方法
+        self.start_hole_pass = start_hole_pass
+        self.get_hole_result = get_hole_result
+
+        # 本次过洞是否已经发起
+        self.started = False
+
+        # 保存本次动作的最终状态，避免重复启动
+        self.finished_status = None
+
+    def update(self):
+        status = py_trees.common.Status
+
+        # 本次调用结束后保留结果，不因重复执行再次过洞
+        # 新路线任务的复位由后续路线执行逻辑统一管理
+        if self.finished_status is not None:
+            return self.finished_status
+
+        # 第一次进入时，只发送一次开始命令
+        if not self.started:
+            self.started = True
+            if not self.start_hole_pass():
+                self.finished_status = status.FAILURE
+                return self.finished_status
+
+        # 过洞模块仍在执行时，保持运行状态
+        result = self.get_hole_result()
+        if result == NavigationResult.RUNNING:
+            return status.RUNNING
+
+        # 根据通信层确认的最终结果，保存动作状态
+        if result == NavigationResult.SUCCEEDED:
+            self.finished_status = status.SUCCESS
+        else:
+            self.finished_status = status.FAILURE
+
+        return self.finished_status
+
+
 # 前往并守住控制区
 class OccupyZone(BehaviourWithPorts):
     # 通过 Python 回调执行导航，不使用 XML 数据端口

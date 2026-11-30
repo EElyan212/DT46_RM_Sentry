@@ -5,6 +5,7 @@ from rm_application.behavior_tree.actions import (
     SetNavigationTask,
     SetPatrolRegion,
     ApplyTacticalMode,
+    PassHole,
     OccupyZone,
     GoResupply,
     ChaseEnemy,
@@ -279,6 +280,13 @@ def create_node_registry(node):
             max_retries=node.occupy_recovery_max_retries,
             round_wait_seconds=node.occupy_recovery_wait_seconds,
             read_progress=lambda action: action.goal_reached_count,
+        ),
+
+        # 仅注册完整过洞动作，后续再接入导航 XML 的执行流程
+        "PassHole": partial(
+            PassHole,
+            start_hole_pass=node.start_hole_pass,
+            get_hole_result=node.get_hole_result,
         ),
 
         # 正常占点动作，恢复流程交给 XML 中的父节点管理

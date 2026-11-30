@@ -1,4 +1,6 @@
 import time
+from uuid import uuid4
+from action_msgs.msg import GoalStatus
 from collections import deque
 from geometry_msgs.msg import PoseStamped
 from nav2_simple_commander.robot_navigator import (
@@ -12,7 +14,7 @@ from rm_interfaces.msg import (
 )
 from std_msgs.msg import Int32
 from rclpy.action import ActionClient
-from rm_interfaces.action import Chase
+from rm_interfaces.action import Chase, HolePass
 from rm_application.behavior_tree.nav_zone import (
     NavigationResult,
     PatrolRegion,
@@ -235,6 +237,24 @@ class RosInterface:
             Chase,
             "/tracker/chase",
         )
+
+        # 调用现有过洞功能提供的 /hole/pass Action
+        self.hole_action_client = ActionClient(
+            self.node,
+            HolePass,
+            "/hole/pass",
+        )
+
+        # 保存本次过洞请求的编号和句柄
+        self.hole_task_id = None
+        self.hole_goal_pending = False
+        self.hole_goal_handle = None
+
+        # 保存过洞执行状态、进度反馈和最终结果
+        self.hole_state = NavigationResult.IDLE
+        self.hole_feedback = None
+        self.hole_result = None
+        self.hole_failure_reason = ""
 
         # 保存追击请求句柄和最终结果
         self.chase_goal_handle = None
@@ -588,6 +608,122 @@ class RosInterface:
         )
         self.node.get_logger().info("已关闭小陀螺")
     
+    def start_hole_pass(self):
+        # 上一次过洞请求尚未明确结束时，不重复发送
+        if self.hole_goal_pending or self.hole_goal_handle is not None:
+            return False
+
+        # 为本次调用生成编号，并清空上一次的反馈和结果
+        self.hole_task_id = f"hole-{uuid4().hex}"
+        self.hole_feedback = None
+        self.hole_result = None
+        self.hole_failure_reason = ""
+
+        # 过洞服务尚未启动时，不能开始过洞
+        if not self.hole_action_client.server_is_ready():
+            self._fail_hole("过洞 Action 服务尚未就绪")
+            return False
+
+        # 创建完整过洞请求，普通开始命令不关联其他任务
+        goal = HolePass.Goal()
+        goal.command = HolePass.Goal.CMD_START
+        goal.task_id = self.hole_task_id
+        goal.related_task_id = ""
+
+        # 记录请求正在等待接受，后续由回调更新执行结果
+        self.hole_state = NavigationResult.RUNNING
+        self.hole_goal_pending = True
+
+        # 异步发送请求，不阻塞行为树
+        try:
+            future = self.hole_action_client.send_goal_async(
+                goal,
+                feedback_callback=self.hole_feedback_callback,
+            )
+            future.add_done_callback(self.hole_goal_response_callback)
+        except Exception as error:
+            # 尚未取得明确答复，保留等待状态，防止重复发起过洞
+            self._fail_hole(f"发送过洞请求异常：{error}")
+            return False
+
+        # 这里只表示请求已经发出，不表示过洞成功
+        return True
+
+    def hole_goal_response_callback(self, future):
+        # 获取过洞服务对开始请求的答复
+        try:
+            handle = future.result()
+        except Exception as error:
+            self._fail_hole(f"读取过洞请求答复异常：{error}")
+            return
+
+        # 服务端已经答复，不再等待请求接受
+        self.hole_goal_pending = False
+
+        # 服务端拒绝请求时，保存失败结果
+        if not handle.accepted:
+            self._fail_hole("过洞请求被拒绝")
+            return
+
+        # 保存请求句柄，直到取得本次调用的最终结果
+        self.hole_goal_handle = handle
+
+        # 异步等待过洞结束
+        try:
+            future = handle.get_result_async()
+            future.add_done_callback(self.hole_result_callback)
+        except Exception as error:
+            # 结果未知时保留句柄，不能认定控制权已经释放
+            self._fail_hole(f"等待过洞结果异常：{error}")
+
+    def hole_feedback_callback(self, message):
+        # 只保存本次任务的运行进度，不据此判断最终成功
+        feedback = message.feedback
+        if feedback.task_id == self.hole_task_id:
+            self.hole_feedback = feedback
+
+    def hole_result_callback(self, future):
+        # 获取过洞 Action 的最终结果
+        try:
+            response = future.result()
+            result = response.result
+        except Exception as error:
+            self._fail_hole(f"读取过洞结果异常：{error}")
+            return
+
+        # 任务编号必须与本次请求一致
+        if result.task_id != self.hole_task_id:
+            self._fail_hole("过洞结果的任务编号不匹配")
+            return
+
+        # 保存完整结果，供后续读取失败原因、位置和交接条件
+        self.hole_result = result
+        self.hole_goal_handle = None
+
+        # 确认正常穿洞成功，并且允许把控制权交回导航
+        succeeded = (
+            response.status == GoalStatus.STATUS_SUCCEEDED
+            and result.status == HolePass.Result.STATUS_SUCCEEDED
+            and result.crossing_completed
+            and result.can_handover
+        )
+        if succeeded:
+            self.hole_state = NavigationResult.SUCCEEDED
+        else:
+            self._fail_hole(
+                result.failure_reason or "过洞未满足成功交接条件"
+            )
+
+    def _fail_hole(self, reason):
+        # 保存失败状态和原因，不在通信层执行恢复动作
+        self.hole_state = NavigationResult.FAILED
+        self.hole_failure_reason = reason
+        self.node.get_logger().error(reason)
+
+    def get_hole_result(self):
+        # 只查询当前过洞状态，不重复发送开始命令
+        return self.hole_state
+
     def start_chase(self):
         # 追击服务尚未启动时，暂时不能开始追击
         if not self.chase_action_client.server_is_ready():

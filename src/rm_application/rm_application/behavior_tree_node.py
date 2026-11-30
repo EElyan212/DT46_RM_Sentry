@@ -310,6 +310,14 @@ class BehaviorTreeNode(Node):
         # 巡逻行为从共享黑板读取当前巡逻区域
         return self.blackboard.patrol_region
 
+    def start_hole_pass(self):
+        # 把开始完整过洞的请求交给统一通信接口
+        return self.ros_interface.start_hole_pass()
+
+    def get_hole_result(self):
+        # 从统一通信接口读取当前过洞状态
+        return self.ros_interface.get_hole_result()
+
     def start_occupy(self, target_position=None):
         # 把默认目标或选好的备用点交给统一通信接口
         return self.ros_interface.start_occupy(target_position)
