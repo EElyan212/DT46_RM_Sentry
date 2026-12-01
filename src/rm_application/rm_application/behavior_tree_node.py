@@ -310,6 +310,80 @@ class BehaviorTreeNode(Node):
         # 巡逻行为从共享黑板读取当前巡逻区域
         return self.blackboard.patrol_region
 
+    def start_occupy_tunnel_plan(self):
+        # 使用原来的中心点作为最终目标，只请求过洞路径
+        return self.ros_interface.start_tunnel_plan(
+            self.ros_interface.center_position
+        )
+
+    def start_resupply_tunnel_plan(self):
+        # 使用原来的补给点作为最终目标，只请求过洞路径
+        return self.ros_interface.start_tunnel_plan(
+            self.ros_interface.home_position
+        )
+
+    def get_tunnel_plan_result(self):
+        # 从统一通信接口读取过洞路径的规划状态
+        return self.ros_interface.get_tunnel_plan_result()
+
+    def get_tunnel_entry_side(self):
+        # 从统一通信接口读取规划确定的入口侧
+        return self.ros_interface.get_tunnel_entry_side()
+
+    def set_hole_entry_side(self, entry_side):
+        # 把本次规划确定的入口侧写入共享黑板
+        self.blackboard.hole_entry_side = entry_side
+
+    def get_hole_entry_side(self):
+        # 后续洞前导航从共享黑板读取入口侧
+        return self.blackboard.hole_entry_side
+
+    def start_hole_entry(self, entry_side):
+        # 把前往指定侧交接点的请求交给统一通信接口
+        return self.ros_interface.start_hole_entry(entry_side)
+
+    def get_hole_entry_result(self):
+        # 从统一通信接口读取洞前导航结果
+        return self.ros_interface.get_hole_entry_result()
+
+    def stop_hole_entry(self):
+        # 把停止洞前导航的请求交给统一通信接口
+        self.ros_interface.stop_hole_entry()
+
+    def prepare_hole_pass(self):
+        # 每次准备过洞时，重新等待姿态树发送关闭命令
+        self.blackboard.hole_spin_stop_sent = False
+        self.blackboard.hole_in_progress = True
+
+    def is_hole_in_progress(self):
+        # 供姿态树判断是否需要保持过洞姿态
+        return self.blackboard.hole_in_progress
+
+    def is_hole_spin_stop_sent(self):
+        # 供过洞动作查询姿态交接是否完成
+        return (
+            self.blackboard.hole_in_progress
+            and self.blackboard.hole_spin_stop_sent
+        )
+
+    def stop_spin_for_hole(self):
+        # 由姿态树发送关闭命令，再记录本次交接完成
+        self.stop_spin()
+        self.blackboard.hole_spin_stop_sent = True
+
+    def finish_hole_pass(self):
+        # 正常过洞成功后，允许姿态树恢复正常控制
+        self.blackboard.hole_in_progress = False
+        self.blackboard.hole_spin_stop_sent = False
+
+    def start_hole_pass(self):
+        # 把开始完整过洞的请求交给统一通信接口
+        return self.ros_interface.start_hole_pass()
+
+    def get_hole_result(self):
+        # 从统一通信接口读取当前过洞状态
+        return self.ros_interface.get_hole_result()
+
     def start_occupy(self, target_position=None):
         # 把默认目标或选好的备用点交给统一通信接口
         return self.ros_interface.start_occupy(target_position)

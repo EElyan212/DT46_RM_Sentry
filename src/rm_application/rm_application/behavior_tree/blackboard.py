@@ -42,3 +42,12 @@ class Blackboard:
 
     # 追击失败冷却结束的时间；0 表示尚未进入冷却
     chase_retry_after: float = 0.0
+
+    # 从准备交接开始，到正常过洞成功结束
+    hole_in_progress: bool = False
+
+    # 本次过洞是否已经发送关闭小陀螺命令
+    hole_spin_stop_sent: bool = False
+
+    # 本次规划确定的入口侧，尚未确定时为 None
+    hole_entry_side: str | None = None

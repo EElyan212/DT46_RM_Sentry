@@ -8,13 +8,11 @@
         "/opt/ros/humble/lib/python3.10/site-packages",
         "/opt/ros/humble/local/lib/python3.10/dist-packages"
     ],
-    
     "clangd.arguments": [
         "--compile-commands-dir=build/",
         "--background-index",
         "--clang-tidy",
         "--header-insertion=never"
     ],
-    "cmake.sourceDirectory": "/home/nico/DT46_RM_Sentry/src/rm_description"
+    "cmake.sourceDirectory": "/home/dt46/DT46_RM_Sentry/src/rm_description"
 }
-

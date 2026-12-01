@@ -70,6 +70,231 @@ class ApplyTacticalMode(BehaviourWithPorts):
         self.set_tactical_mode(candidate)
         return py_trees.common.Status.SUCCESS
 
+# 获取过洞路径，并保存本次任务的入口侧
+class PrepareTunnelRoute(BehaviourWithPorts):
+    # 通过 Python 回调请求规划，不使用 XML 数据端口
+    INPUT_PORTS = {}
+    OUTPUT_PORTS = {}
+
+    def __init__(
+        self,
+        name,
+        start_tunnel_plan,
+        get_tunnel_plan_result,
+        get_tunnel_entry_side,
+        set_hole_entry_side,
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+
+        # 启动规划、查询结果和保存入口侧的方法
+        self.start_tunnel_plan = start_tunnel_plan
+        self.get_tunnel_plan_result = get_tunnel_plan_result
+        self.get_tunnel_entry_side = get_tunnel_entry_side
+        self.set_hole_entry_side = set_hole_entry_side
+
+        # 本次是否已经发送规划请求
+        self.started = False
+
+        # 保存最终结果，避免每轮执行时重复规划
+        self.finished_status = None
+
+    def update(self):
+        status = py_trees.common.Status
+
+        # 本次动作结束后保留结果，新路线任务的复位后续统一管理
+        if self.finished_status is not None:
+            return self.finished_status
+
+        # 第一次进入时，清理旧入口并发送一次规划请求
+        if not self.started:
+            self.set_hole_entry_side(None)
+
+            if not self.start_tunnel_plan():
+                self.finished_status = status.FAILURE
+                return self.finished_status
+
+            self.started = True
+
+        # 规划尚未结束时，等待下一轮继续查询
+        result = self.get_tunnel_plan_result()
+        if result == NavigationResult.RUNNING:
+            return status.RUNNING
+
+        if result != NavigationResult.SUCCEEDED:
+            self.finished_status = status.FAILURE
+            return self.finished_status
+
+        # 只有取得有效入口侧，才允许继续洞前导航
+        entry_side = self.get_tunnel_entry_side()
+        if entry_side not in ("A", "B"):
+            self.finished_status = status.FAILURE
+            return self.finished_status
+
+        self.set_hole_entry_side(entry_side)
+        self.finished_status = status.SUCCESS
+        return self.finished_status
+
+
+# 前往本次入洞侧的交接点
+class GoToHoleEntry(BehaviourWithPorts):
+    # 通过 Python 回调执行导航，不使用 XML 数据端口
+    INPUT_PORTS = {}
+    OUTPUT_PORTS = {}
+
+    def __init__(
+        self,
+        name,
+        start_hole_entry,
+        get_hole_entry_result,
+        stop_hole_entry,
+        is_navigation_stopped,
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+
+        # 启动、查询和停止洞前导航的方法
+        self.start_hole_entry = start_hole_entry
+        self.get_hole_entry_result = get_hole_entry_result
+        self.stop_hole_entry = stop_hole_entry
+
+        # 确认旧导航和追击任务已经释放的方法
+        self.is_navigation_stopped = is_navigation_stopped
+
+        # 本次导航是否已经启动、是否已经到达
+        self.started = False
+        self.arrived = False
+
+        # 保存最终结果，避免等待过洞时重复导航
+        self.finished_status = None
+
+    def update(self):
+        status = py_trees.common.Status
+
+        # 本次动作结束后直接返回已保存的结果
+        if self.finished_status is not None:
+            return self.finished_status
+
+        # 第一次进入时，等待旧任务释放后发送交接点
+        if not self.started:
+            if not self.is_navigation_stopped():
+                return status.RUNNING
+
+            if not self.start_hole_entry():
+                self.finished_status = status.FAILURE
+                return self.finished_status
+
+            self.started = True
+
+        # 尚未到达时，继续查询当前导航
+        if not self.arrived:
+            result = self.get_hole_entry_result()
+
+            if result == NavigationResult.RUNNING:
+                return status.RUNNING
+
+            # 只有成功到达，才能继续后面的过洞动作
+            if result != NavigationResult.SUCCEEDED:
+                self.finished_status = status.FAILURE
+                return self.finished_status
+
+            self.arrived = True
+
+        # 确认导航已经结束，才允许向后交接
+        if not self.is_navigation_stopped():
+            return status.RUNNING
+
+        self.finished_status = status.SUCCESS
+        return self.finished_status
+
+    def terminate(self, new_status):
+        # 只取消尚未结束的洞前导航，不取消已经启动的过洞模块
+        # 终态与 PassHole 一样保留，新路线任务的复位后续统一管理
+        if new_status == py_trees.common.Status.INVALID:
+            if (
+                self.started
+                and not self.arrived
+                and self.finished_status is None
+            ):
+                self.stop_hole_entry()
+                self.started = False
+
+
+# 执行一次完整过洞，正常阶段由过洞模块内部推进
+class PassHole(BehaviourWithPorts):
+    # 通过 Python 回调执行过洞，不使用 XML 数据端口
+    INPUT_PORTS = {}
+    OUTPUT_PORTS = {}
+
+    def __init__(
+        self,
+        name,
+        prepare_hole_pass,
+        is_hole_spin_stop_sent,
+        start_hole_pass,
+        get_hole_result,
+        finish_hole_pass,
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+
+        # 准备姿态交接和查询关闭命令发送情况的方法
+        self.prepare_hole_pass = prepare_hole_pass
+        self.is_hole_spin_stop_sent = is_hole_spin_stop_sent
+
+        # 启动过洞、查询结果和结束过洞流程的方法
+        self.start_hole_pass = start_hole_pass
+        self.get_hole_result = get_hole_result
+        self.finish_hole_pass = finish_hole_pass
+
+        # 本次是否已经请求姿态交接、是否已发起过洞
+        self.prepared = False
+        self.started = False
+
+        # 保存本次动作的最终状态，避免重复启动
+        self.finished_status = None
+
+    def update(self):
+        status = py_trees.common.Status
+
+        # 本次调用结束后保留结果，不因重复执行再次过洞
+        # 新路线任务的复位由后续路线执行逻辑统一管理
+        if self.finished_status is not None:
+            return self.finished_status
+
+        # 第一次进入时，通知姿态树准备过洞
+        if not self.prepared:
+            self.prepare_hole_pass()
+            self.prepared = True
+
+        # 等姿态树发送关闭命令后，才能启动过洞模块
+        if not self.started:
+            if not self.is_hole_spin_stop_sent():
+                return status.RUNNING
+
+            if not self.start_hole_pass():
+                self.finished_status = status.FAILURE
+                return self.finished_status
+
+            self.started = True
+
+        # 过洞模块仍在执行时，保持运行状态
+        result = self.get_hole_result()
+        if result == NavigationResult.RUNNING:
+            return status.RUNNING
+
+        # 根据通信层确认的最终结果，保存动作状态
+        if result == NavigationResult.SUCCEEDED:
+            # 穿越完成并允许交接后，恢复正常姿态
+            self.finish_hole_pass()
+            self.finished_status = status.SUCCESS
+        else:
+            # 失败时保留过洞姿态，后续再接恢复流程
+            self.finished_status = status.FAILURE
+
+        return self.finished_status
+
+
 # 前往并守住控制区
 class OccupyZone(BehaviourWithPorts):
     # 通过 Python 回调执行导航，不使用 XML 数据端口
@@ -497,6 +722,33 @@ class ChaseEnemy(BehaviourWithPorts):
         if self.running:
             self.stop_chase()
             self.running = False
+
+# 过洞期间保持小陀螺关闭
+class HoldSpinStopped(BehaviourWithPorts):
+    INPUT_PORTS = {}
+    OUTPUT_PORTS = {}
+
+    def __init__(
+        self,
+        name,
+        stop_spin_for_hole,
+        is_hole_spin_stop_sent,
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+
+        # 发送关闭命令和查询本次发送记录的方法
+        self.stop_spin_for_hole = stop_spin_for_hole
+        self.is_hole_spin_stop_sent = is_hole_spin_stop_sent
+
+    def update(self):
+        # 每次过洞只发送一次关闭命令
+        if not self.is_hole_spin_stop_sent():
+            self.stop_spin_for_hole()
+
+        # 持续占用过洞姿态分支，避免执行正常小陀螺动作
+        return py_trees.common.Status.RUNNING
+
 
 # 持续开启底盘小陀螺
 class SpinChassis(BehaviourWithPorts):

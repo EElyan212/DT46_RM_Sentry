@@ -1,0 +1,238 @@
+#   1. 行为树先用 Nav2 把机器人导航到洞前交接点，并让 Nav2 停下来；
+#   2. 行为树发送 command=CMD_START 的 Goal，然后阻塞等待 Result；
+#   3. hole_behavior 自己完成“判断进入方向 -> 云台入洞 -> 轴对齐进洞 ->
+#      洞内行驶 -> 出洞 -> 云台恢复”的完整流程；
+#   4. 行为树拿到 Result 后，再恢复 Nav2 继续导航。
+
+# -----------------------------------------------------------------------------
+# 二、一次正常过洞的完整时序
+# -----------------------------------------------------------------------------
+#   [行为树]  Nav2 到达洞前交接点 -> 停止 Nav2
+#   [行为树]  send_goal(command=CMD_START, task_id="hole-xxx")
+#   [过洞]    收到 START
+#   [过洞]    用 TF 位姿 + 洞矩形按 y 轴判断 entry_direction
+#   [过洞]    /hole/block = true           (串口把底盘线速度强制置零)
+#   [过洞]    /gimbal/cliss_mode = 0       (请求云台进入入洞姿态)
+#   [过洞]    等待 /hole/gimbal_state 的 state == 0
+#   [过洞]    收到 state=0 后才使能 axis_align（未确认绝不启动底盘）
+#   [过洞]    /hole/block = false          (允许 axis_align 驱动底盘)
+#   [过洞]    等待 /hole/status 的 inside == true
+#   [过洞]    inside == true  -> 阶段 INSIDE，继续保持 cliss_mode=0
+#   [过洞]    inside 由 true 变 false -> 立即 /hole/block = true
+#   [过洞]    用同一个 entry_direction 判断是从出口侧还是入口侧出来的
+#   [过洞]    /gimbal/cliss_mode = 1       (请求云台恢复出洞/正常姿态)
+#   [过洞]    等待 /hole/gimbal_state 的 state == 1
+#   [过洞]    收到 state=1 -> /hole/block = false，返回 Result
+#   [行为树]  收到 SUCCEEDED + crossing_completed=true -> 恢复 Nav2
+#
+# -----------------------------------------------------------------------------
+# 三、线程模型
+# -----------------------------------------------------------------------------
+# hole_behavior 使用 MultiThreadedExecutor(num_threads=2)：
+#   - 线程 A：阻塞执行 execute_callback 中的过洞状态机；
+#   - 线程 B：处理 Goal/取消请求、/hole/status、/hole/gimbal_state，
+#             并定时重发 /hole/block 和 /gimbal/cliss_mode。
+# 因此过洞过程中 Feedback 会持续更新，外部取消也能被及时响应。
+#
+# -----------------------------------------------------------------------------
+# 四、Goal / Result / Feedback 的关系
+# -----------------------------------------------------------------------------
+#   Goal     : 调用方 -> 服务端，一次请求只发一次；
+#   Feedback : 服务端 -> 调用方，执行过程中多次发布，用于显示进度；
+#   Result   : 服务端 -> 调用方，任务结束时只发布一次，是最终结论。
+#
+# 约定：
+#   - Result.status 永远不会是 STATUS_RUNNING；
+#   - 只有“START 正常穿洞成功”时 Result.crossing_completed 才为 true；
+#   - 后退成功也是 STATUS_SUCCEEDED，但 crossing_completed=false，
+#     因为它只表示“退回了入口”，不代表完成了穿洞。
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Goal —— 行为树 -> 过洞节点
+# -----------------------------------------------------------------------------
+#
+# 说明：
+# command 取值（三选一，必须填写）：
+#   CMD_START   = 1  开始一次完整的过洞流程；
+#   CMD_RETREAT = 2  沿“进入方向的反方向”退回入口侧,要先调用一次取消指令再运行后退；
+#   CMD_CANCEL  = 3  取消一次正在执行的过洞任务（调试/手动用）。
+uint8 CMD_START=1
+uint8 CMD_RETREAT=2
+uint8 CMD_CANCEL=3
+
+# command：本次请求要做什么，取值见上面的三个常量。
+uint8 command
+
+# task_id：调用方生成的任务唯一编号，建议格式 "hole-<时间戳>-<序号>"。
+#   - START 时必填，不能为空字符串；
+#   - 服务端用它做去重：
+#       同一 task_id 正在执行  -> 立即返回 FAILED + BUSY，不会并发过洞；
+#       同一 task_id 已经完成  -> 直接回放缓存结果，不会重复过洞；
+#   - Feedback / Result 会原样回传该字段，便于调用方把结果和请求对上。
+string task_id
+
+# related_task_id：本次请求所针对的那一次 START 的 task_id。
+#   - CMD_START   时留空字符串；
+#   - CMD_RETREAT 时必填：服务端用它取出那次 START 保存的进入方向，
+#                 后退方向 = 进入方向的反方向；
+#   - CMD_CANCEL  时必填：服务端用它找到要取消的任务；
+#   - 找不到对应任务时返回 FAILED + failure_reason=TASK_NOT_FOUND。
+string related_task_id
+---
+
+# -----------------------------------------------------------------------------
+# Result —— 过洞节点 -> 行为树（任务结束时只发一次）
+# -----------------------------------------------------------------------------
+#
+# 行为树应以 Result.status 作为最终判断依据，不要只看 Feedback。
+#
+# status 取值（Result 中不会出现 STATUS_RUNNING）：
+#   STATUS_SUCCEEDED = 2  任务成功结束；
+#   STATUS_FAILED    = 3  任务失败，原因见 failure_reason；
+#   STATUS_CANCELED  = 4  任务被取消。
+#
+# 注意：Result 与 Feedback 中的 STATUS_* 常量取值保持一致，
+#       避免同一含义在不同消息里编号不同导致判断错误。
+uint8 STATUS_RUNNING=1
+uint8 STATUS_SUCCEEDED=2
+uint8 STATUS_FAILED=3
+uint8 STATUS_CANCELED=4
+
+# phase 取值：任务结束时机器人停在哪个阶段。
+#   PHASE_IDLE            = 0  尚未开始 / 已回到待机；
+#   PHASE_WAIT_GIMBAL     = 1  已下发 cliss_mode=0，等待电控回传 state=0；
+#   PHASE_ENTERING        = 2  已使能 axis_align，正在对齐并驶向洞口；
+#   PHASE_INSIDE          = 3  已确认进入洞内，正在洞内行驶；
+#   PHASE_EXIT_TRAVEL     = 4  刚检测到出洞，正在判断出洞侧并停车；
+#   PHASE_WAIT_EXIT_GIMBAL= 5  已下发 cliss_mode=1，等待电控回传 state=1；
+#   PHASE_DONE            = 6  流程完成；
+#   PHASE_RETREATING      = 7  正在后退回入口。
+uint8 PHASE_IDLE=0
+uint8 PHASE_WAIT_GIMBAL=1
+uint8 PHASE_ENTERING=2
+uint8 PHASE_INSIDE=3
+uint8 PHASE_EXIT_TRAVEL=4
+uint8 PHASE_WAIT_EXIT_GIMBAL=5
+uint8 PHASE_DONE=6
+uint8 PHASE_RETREATING=7
+
+# current_position 取值：机器人最终所处的位置分类（不含任何距离信息）。
+#   POS_UNKNOWN    = 0  定位无效、方向未知，或处于无法分类的区域；
+#   POS_ENTRY_SAFE = 1  在入口侧、洞外，可以安全地把控制权交回导航；
+#   POS_INSIDE     = 2  在洞内，绝不允许交回导航；
+#   POS_EXIT_SAFE  = 3  在出口侧、洞外，可以安全地把控制权交回导航。
+# 说明：出口侧不再区分“刚出洞”和“出口安全位置”，统一为 POS_EXIT_SAFE。
+uint8 POS_UNKNOWN=0
+uint8 POS_ENTRY_SAFE=1
+uint8 POS_INSIDE=2
+uint8 POS_EXIT_SAFE=3
+
+# task_id：原样回传 Goal 中的 task_id。
+string task_id
+
+# status：最终状态，取值见上面的 STATUS_* 常量，绝不会是 STATUS_RUNNING。
+uint8 status
+
+# phase：任务结束时所在的阶段，取值见上面的 PHASE_* 常量。
+uint8 phase
+
+# failure_reason：失败/取消原因，正常成功时为空字符串。
+# 可能出现的标准原因字符串：
+#   INVALID_GOAL           Goal 参数非法（如 task_id 为空）
+#   BUSY                   已有另一个过洞任务正在执行
+#   TASK_NOT_FOUND         related_task_id 找不到对应任务
+#   HOLE_DISABLED          过洞检测未启用
+#   STATUS_TIMEOUT         /hole/status 超时
+#   LOCALIZATION_LOST      TF 位姿获取失败
+#   ALREADY_INSIDE         START 时机器人已经在洞内
+#   INVALID_START_POSE     START 时机器人在洞口侧面等非法位置
+#   GIMBAL_TIMEOUT         等待入洞云台状态 state=0 超时
+#   ALIGN_TIMEOUT          等待机器人进入洞内超时
+#   MOTION_STALLED         洞内长时间没有位移
+#   LATERAL_ERROR          axis_align 报告横向误差超限
+#   EXIT_GIMBAL_TIMEOUT    等待出洞云台状态 state=1 超时
+#   EXIT_ON_ENTRY_SIDE     出洞时发现机器人位于入口侧（其实是退了回去）
+#   UNCONFIRMED_ENTRY      从未确认进洞却检测到出洞
+#   RETREAT_TIMEOUT        后退超时
+#   CANCELED               被取消
+string failure_reason
+
+# current_position：最终位置分类，取值见上面的 POS_* 常量。
+uint8 current_position
+
+# can_handover：当前是否允许把底盘控制权交回导航（恢复 Nav2）。
+#   true  : 已停车、axis_align 已关闭、且位于入口侧或出口侧洞外；
+#   false : 仍在洞内、定位未知、或后退尚未完成。
+bool can_handover
+
+# crossing_completed：本次任务是否真正完成了“从一侧穿到另一侧”。
+#   START 正常穿洞成功          -> true
+#   RETREAT 成功（只退回入口）  -> false
+#   取消 / 失败                 -> false
+bool crossing_completed
+
+# cliss_mode：任务结束时过洞节点下发的云台指令值（0 或 1）。
+#   0 = 入洞姿态；1 = 出洞/正常姿态。
+int32 cliss_mode
+
+# gimbal_state：任务结束时电控回传的云台实际状态。
+#   -1 = 未知/未收到（串口协议尚未接入时一直是 -1）；
+#    0 = 已到入洞姿态；
+#    1 = 已到出洞/正常姿态。
+int8 gimbal_state
+
+# entry_direction：过洞节点在 START 时判断出的进入方向，供调试和行为树记录。
+#   +1 = 机器人从 -y 侧进入，沿 +y 方向穿洞；
+#   -1 = 机器人从 +y 侧进入，沿 -y 方向穿洞；
+#    0 = 未知（未开始或判断失败）。
+int8 entry_direction
+---
+
+# -----------------------------------------------------------------------------
+# Feedback —— 过洞节点 -> 行为树（执行过程中周期性发布）
+# -----------------------------------------------------------------------------
+#
+# Feedback 只用于显示进度和调试，最终判断必须看 Result。
+# 阶段切换时会立即发布一次；执行期间按控制频率持续发布。
+#
+# 注意（重要）：Feedback 段这里故意不再重复声明 STATUS_* / PHASE_* / POS_*
+# 常量，全部统一使用 Result 段中的同名常量（HolePass.Result.*）。
+# 原因：ROS 2 Humble 的 action IDL 解析器在 Result 和 Feedback 存在同名常量时，
+# 会把这些常量错误地合并到同一个结构体，导致 C++ 编译出现 redefinition 错误。
+# 所以 Feedback 只保留字段，取值含义与 Result 中的常量完全一致：
+#   status : 执行中固定为 STATUS_RUNNING；结束时为最终状态；
+#   phase  : PHASE_*；
+#   current_position : POS_*。
+#
+# task_id：原样回传 Goal 中的 task_id。
+string task_id
+
+# status：执行中为 STATUS_RUNNING，结束时为最终状态。
+uint8 status
+
+# phase：当前所处阶段。
+uint8 phase
+
+# failure_reason：执行中通常为空；失败/取消时写标准原因字符串。
+string failure_reason
+
+# current_position：当前所处的位置分类，不包含距离信息。
+uint8 current_position
+
+# can_handover：当前这一时刻是否允许导航接手。
+# 注意：过洞过程中即使短暂停车，只要还在洞内就必须为 false。
+bool can_handover
+
+# cliss_mode：当前下发的云台指令值（0 或 1）。
+int32 cliss_mode
+
+# gimbal_state：当前电控回传的云台状态（-1 未知 / 0 入洞姿态 / 1 正常姿态）。
+int8 gimbal_state
+
+# entry_direction：本次任务在 START 时判断出的进入方向（+1 / -1 / 0）。
+int8 entry_direction
+
+
+
