@@ -36,6 +36,17 @@ behavior_tree_node:
     center: [3.0, 2.0]
     home: [0.65, 0.15]
 
+    # 洞两侧的交接点，使用 map 坐标，单位：米
+    # A 为 y 较小的一侧，B 为 y 较大的一侧
+    # 每次只导航到本次入洞侧的交接点
+    # .nan 表示尚未配置，填写实际坐标后才能使用
+    hole_side_a: [.nan, .nan]
+    hole_side_b: [.nan, .nan]
+
+    # 规划过洞路径时必须经过的洞内点，使用 map 坐标
+    # 初始值沿用当前过洞模块的轴线点
+    hole_waypoint: [-0.08, 1.847]
+
     # 是否开启巡逻；关闭后，原本需要巡逻时改为停车
     # 不影响追击、区外回点和回血
     patrol_enabled: true

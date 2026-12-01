@@ -1,8 +1,10 @@
+import math
 import time
 from uuid import uuid4
 from action_msgs.msg import GoalStatus
 from collections import deque
 from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import ComputePathThroughPoses
 from nav2_simple_commander.robot_navigator import (
     BasicNavigator,
     TaskResult,
@@ -15,6 +17,10 @@ from rm_interfaces.msg import (
 from std_msgs.msg import Int32
 from rclpy.action import ActionClient
 from rm_interfaces.action import Chase, HolePass
+from rm_application.hole_geometry import (
+    find_tunnel_entry_side,
+    point_in_rect,
+)
 from rm_application.behavior_tree.nav_zone import (
     NavigationResult,
     PatrolRegion,
@@ -48,6 +54,34 @@ class RosInterface:
         self.node.declare_parameter(
             "home",
             [-0.233, 0.833],
+        )
+
+        # 声明洞两侧的交接点，启动时由 YAML 提供实际坐标
+        self.node.declare_parameter(
+            "hole_side_a",
+            [float("nan"), float("nan")],
+        )
+        self.node.declare_parameter(
+            "hole_side_b",
+            [float("nan"), float("nan")],
+        )
+
+        # 声明洞内途经点和复用的洞矩形
+        self.node.declare_parameter(
+            "hole_waypoint",
+            [float("nan"), float("nan")],
+        )
+        self.node.declare_parameter(
+            "hole_rect",
+            [float("nan")] * 4,
+        )
+
+        # 保存规划所需的固定几何信息
+        self.hole_waypoint = tuple(
+            self.node.get_parameter("hole_waypoint").value
+        )
+        self.hole_rect = tuple(
+            self.node.get_parameter("hole_rect").value
         )
 
         # 声明三个巡逻子区域和最小巡逻距离
@@ -256,6 +290,23 @@ class RosInterface:
         self.hole_result = None
         self.hole_failure_reason = ""
 
+        # 只请求路径，不向导航执行器发送运动目标
+        self.tunnel_plan_client = ActionClient(
+            self.node,
+            ComputePathThroughPoses,
+            "/compute_path_through_poses",
+        )
+
+        # 保存规划请求和执行状态
+        self.tunnel_plan_pending = False
+        self.tunnel_plan_handle = None
+        self.tunnel_plan_state = NavigationResult.IDLE
+
+        # 保存返回的路径、入口侧和失败原因
+        self.tunnel_plan_path = None
+        self.tunnel_entry_side = None
+        self.tunnel_plan_failure_reason = ""
+
         # 保存追击请求句柄和最终结果
         self.chase_goal_handle = None
         self.chase_result = None
@@ -432,6 +483,188 @@ class RosInterface:
         pose.pose.orientation.w = 1.0
 
         return pose
+
+    def start_tunnel_plan(self, final_target):
+        # 上一次规划请求尚未明确结束时，不重复发送
+        if self.tunnel_plan_pending or self.tunnel_plan_handle is not None:
+            return False
+
+        # 清理上一次规划结果
+        self.tunnel_plan_path = None
+        self.tunnel_entry_side = None
+        self.tunnel_plan_failure_reason = ""
+
+        # 检查最终目标和洞内途经点是否为有效坐标
+        for position in (final_target, self.hole_waypoint):
+            if len(position) != 2 or not all(
+                math.isfinite(value) for value in position
+            ):
+                self._fail_tunnel_plan("最终目标或洞内途经点配置无效")
+                return False
+
+        # 检查洞矩形参数
+        rect = self.hole_rect
+        if len(rect) != 4 or not all(math.isfinite(value) for value in rect):
+            self._fail_tunnel_plan("洞矩形配置无效")
+            return False
+
+        x_min, x_max, y_min, y_max = rect
+        if x_min >= x_max or y_min >= y_max:
+            self._fail_tunnel_plan("洞矩形边界顺序错误")
+            return False
+
+        if not point_in_rect(*self.hole_waypoint, *rect):
+            self._fail_tunnel_plan("洞内途经点不在洞矩形内")
+            return False
+
+        # 规划服务尚未就绪时，直接报告本次失败
+        if not self.tunnel_plan_client.server_is_ready():
+            self._fail_tunnel_plan("Nav2 路径规划服务尚未就绪")
+            return False
+
+        # 要求先经过洞内途经点，再到达本次最终目标
+        goal = ComputePathThroughPoses.Goal()
+        goal.goals = [
+            self.create_navigation_pose(self.hole_waypoint),
+            self.create_navigation_pose(final_target),
+        ]
+
+        # 由规划器读取机器人当前位置作为起点
+        goal.use_start = False
+        goal.planner_id = ""
+
+        self.tunnel_plan_state = NavigationResult.RUNNING
+        self.tunnel_plan_pending = True
+
+        # 异步发送，只请求规划，不启动导航运动
+        try:
+            future = self.tunnel_plan_client.send_goal_async(goal)
+            future.add_done_callback(self.tunnel_plan_response_callback)
+        except Exception as error:
+            # 答复未知时保留等待记录，避免重复发送
+            self._fail_tunnel_plan(f"发送过洞路径规划请求异常：{error}")
+            return False
+
+        return True
+
+    def tunnel_plan_response_callback(self, future):
+        # 接收规划服务对本次请求的答复
+        try:
+            handle = future.result()
+        except Exception as error:
+            self._fail_tunnel_plan(f"读取规划请求答复异常：{error}")
+            return
+
+        self.tunnel_plan_pending = False
+
+        if not handle.accepted:
+            self._fail_tunnel_plan("过洞路径规划请求被拒绝")
+            return
+
+        self.tunnel_plan_handle = handle
+
+        # 异步等待路径结果，不阻塞行为树
+        try:
+            result_future = handle.get_result_async()
+            result_future.add_done_callback(self.tunnel_plan_result_callback)
+        except Exception as error:
+            # 保留句柄，不能把结果未知当作请求已经结束
+            self._fail_tunnel_plan(f"等待规划结果异常：{error}")
+
+    def tunnel_plan_result_callback(self, future):
+        # 获取规划 Action 的最终结果
+        try:
+            response = future.result()
+        except Exception as error:
+            self._fail_tunnel_plan(f"读取规划结果异常：{error}")
+            return
+
+        # 收到终态后，释放本次规划句柄
+        self.tunnel_plan_handle = None
+
+        if response.status != GoalStatus.STATUS_SUCCEEDED:
+            self._fail_tunnel_plan("Nav2 未成功生成过洞路径")
+            return
+
+        path = response.result.path
+        self.tunnel_plan_path = path
+
+        # 几何计算使用 map 坐标，不能混用其他坐标系
+        if path.header.frame_id != "map":
+            self._fail_tunnel_plan("规划路径不是 map 坐标系")
+            return
+
+        # 将 Nav2 路径转换为纯几何函数接收的坐标列表
+        points = [
+            (pose.pose.position.x, pose.pose.position.y)
+            for pose in path.poses
+        ]
+
+        # 调用已经写好的算法，检查完整穿洞并确定入口侧
+        entry_side = find_tunnel_entry_side(points, self.hole_rect)
+        if entry_side is None:
+            self._fail_tunnel_plan("规划路径没有形成有效的完整穿洞")
+            return
+
+        self.tunnel_entry_side = entry_side
+        self.tunnel_plan_state = NavigationResult.SUCCEEDED
+
+    def _fail_tunnel_plan(self, reason):
+        # 保存失败原因，不启动导航或过洞
+        self.tunnel_plan_state = NavigationResult.FAILED
+        self.tunnel_plan_failure_reason = reason
+        self.node.get_logger().error(reason)
+
+    def get_tunnel_plan_result(self):
+        # 只读取规划状态，不重复发送请求
+        return self.tunnel_plan_state
+
+    def get_tunnel_entry_side(self):
+        # 规划成功后返回 A 或 B，尚未得到有效结果时返回 None
+        return self.tunnel_entry_side
+
+    def start_hole_entry(self, entry_side):
+        # 根据本次入洞侧选择交接点
+        parameter_names = {
+            "A": "hole_side_a",
+            "B": "hole_side_b",
+        }
+        parameter_name = parameter_names.get(entry_side)
+
+        if parameter_name is None:
+            self.node.get_logger().error("过洞入洞侧必须为 A 或 B")
+            return False
+
+        # 未配置有效坐标时，不发送导航目标
+        position = self.node.get_parameter(parameter_name).value
+        if len(position) != 2 or not all(
+            math.isfinite(value) for value in position
+        ):
+            self.node.get_logger().error(
+                f"{parameter_name} 尚未配置有效的交接点坐标"
+            )
+            return False
+
+        # 旧导航尚未释放时，不覆盖原来的目标
+        if not self.is_navigation_stopped():
+            return False
+
+        # 复用现有 Nav2 接口，导航到入洞侧交接点
+        target_pose = self.create_navigation_pose(position)
+        if not self.navigator.goToPose(target_pose):
+            return False
+
+        # 单独记录这段导航的归属
+        self.navigation_owner = "hole_entry"
+        return True
+
+    def get_hole_entry_result(self):
+        # 查询洞前导航结果，结束时由公共方法释放归属
+        return self.get_navigation_result("hole_entry")
+
+    def stop_hole_entry(self):
+        # 只取消前往交接点的导航，不取消过洞模块
+        self.stop_navigation("hole_entry")
 
     def start_occupy(self, target_position=None):
         # 未提供备用点时，使用原来的默认占点目标

@@ -1,7 +1,8 @@
 """过洞客户端及行为树动作测试，不启动 ROS 节点或底盘运动。"""
 
 from concurrent.futures import Future
-from types import SimpleNamespace
+from pathlib import Path
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import py_trees
@@ -10,9 +11,12 @@ from action_msgs.msg import GoalStatus
 from rm_interfaces.action import HolePass
 
 from rm_application.behavior_tree.actions import PassHole
+from rm_application.behavior_tree.blackboard import Blackboard
 from rm_application.behavior_tree.nav_zone import NavigationResult
 from rm_application.behavior_tree.registry import create_node_registry
 from rm_application.behavior_tree.ros_interface import RosInterface
+from rm_application.behavior_tree.xml_loader import load_behavior_tree
+from rm_application.behavior_tree_node import BehaviorTreeNode
 
 
 def make_client():
@@ -166,8 +170,11 @@ def test_action_retains_outcome_without_restarting_or_canceling(succeeded):
     interface, accepted, handle, finished = make_client()
     action = PassHole(
         name="过洞测试",
+        prepare_hole_pass=Mock(),
+        is_hole_spin_stop_sent=Mock(return_value=True),
         start_hole_pass=interface.start_hole_pass,
         get_hole_result=interface.get_hole_result,
+        finish_hole_pass=Mock(),
     )
     status = py_trees.common.Status
     action.tick_once()
@@ -189,15 +196,24 @@ def test_action_retains_outcome_without_restarting_or_canceling(succeeded):
     assert action.status == expected
     interface.hole_action_client.send_goal_async.assert_called_once()
     handle.cancel_goal_async.assert_not_called()
+    assert action.finish_hole_pass.call_count == int(succeeded)
 
 
 def test_failed_start_is_not_retried_by_ticks():
     start = Mock(return_value=False)
-    action = PassHole("过洞测试", start, Mock())
+    action = PassHole(
+        name="过洞测试",
+        prepare_hole_pass=Mock(),
+        is_hole_spin_stop_sent=Mock(return_value=True),
+        start_hole_pass=start,
+        get_hole_result=Mock(),
+        finish_hole_pass=Mock(),
+    )
     action.tick_once()
     action.tick_once()
     assert action.status == py_trees.common.Status.FAILURE
     start.assert_called_once()
+    action.finish_hole_pass.assert_not_called()
 
 
 def test_registry_can_construct_pass_hole():
@@ -207,3 +223,105 @@ def test_registry_can_construct_pass_hole():
     assert isinstance(action, PassHole)
     assert action.start_hole_pass == node.start_hole_pass
     assert action.get_hole_result == node.get_hole_result
+
+
+def make_stance_handover():
+    # 使用实际主节点回调和姿态 XML，不启动 ROS 节点或发送底盘命令
+    node = Mock()
+    node.blackboard = Blackboard(match_progress=4)
+    events = []
+    node.ros_interface.start_spin.side_effect = lambda: events.append("spin_on") or True
+    node.ros_interface.stop_spin.side_effect = lambda: events.append("spin_off")
+    node.ros_interface.start_hole_pass.side_effect = lambda: events.append("hole_start") or True
+    node.ros_interface.get_hole_result.return_value = NavigationResult.RUNNING
+    for name in (
+        "prepare_hole_pass", "is_hole_in_progress", "is_hole_spin_stop_sent",
+        "stop_spin_for_hole", "finish_hole_pass", "start_hole_pass",
+        "get_hole_result", "start_spin", "stop_spin", "get_match_progress",
+    ):
+        setattr(node, name, MethodType(getattr(BehaviorTreeNode, name), node))
+
+    xml_path = (
+        Path(__file__).resolve().parents[1]
+        / "rm_application" / "behavior_tree" / "tree" / "stance_tree.xml"
+    )
+    stance = load_behavior_tree(node, xml_path)
+    action = create_node_registry(node)["PassHole"](name="过洞交接测试")
+    return node, stance, action, events
+
+
+@pytest.mark.parametrize("initially_spinning", [True, False])
+def test_stance_closes_before_passage_and_resumes_after_success(initially_spinning):
+    node, stance, action, events = make_stance_handover()
+    if initially_spinning:
+        stance.tick_once()
+        assert events == ["spin_on"]
+    events.clear()
+
+    # 先执行导航侧动作时，只请求姿态交接，不能提前启动过洞
+    action.tick_once()
+    action.tick_once()
+    assert action.status == py_trees.common.Status.RUNNING
+    assert node.blackboard.hole_in_progress
+    assert not node.blackboard.hole_spin_stop_sent
+    assert events == []
+
+    # 姿态树发出关闭命令，下轮导航侧才能启动过洞
+    stance.tick_once()
+    assert node.blackboard.hole_spin_stop_sent
+    assert events and set(events) == {"spin_off"}
+    action.tick_once()
+    assert events[-1] == "hole_start"
+    count = len(events)
+    for _ in range(3):
+        action.tick_once()
+        stance.tick_once()
+    assert len(events) == count
+
+    # 正常成功清除标记，由原姿态分支重新开启
+    node.ros_interface.get_hole_result.return_value = NavigationResult.SUCCEEDED
+    action.tick_once()
+    assert action.status == py_trees.common.Status.SUCCESS
+    assert not node.blackboard.hole_in_progress
+    assert not node.blackboard.hole_spin_stop_sent
+    assert events[-1] == "hole_start"
+    stance.tick_once()
+    assert events[-1] == "spin_on"
+    action.tick_once()
+    stance.tick_once()
+    assert events.count("hole_start") == 1
+    assert events.count("spin_on") == 1
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+def test_stance_stays_closed_on_passage_failure(rejected):
+    node, stance, action, events = make_stance_handover()
+    action.tick_once()
+    stance.tick_once()
+    if rejected:
+        node.ros_interface.start_hole_pass.side_effect = lambda: False
+    else:
+        node.ros_interface.get_hole_result.return_value = NavigationResult.FAILED
+    action.tick_once()
+    assert action.status == py_trees.common.Status.FAILURE
+    assert node.blackboard.hole_in_progress
+    for _ in range(3):
+        stance.tick_once()
+        action.tick_once()
+    assert "spin_on" not in events
+    node.ros_interface.start_hole_pass.assert_called_once()
+
+
+def test_stance_does_not_resume_after_match_ends_and_refreshes_handover():
+    node, stance, action, events = make_stance_handover()
+    # 新一轮准备不能复用遗留的关闭记录
+    node.blackboard.hole_spin_stop_sent = True
+    action.tick_once()
+    assert not node.blackboard.hole_spin_stop_sent
+    stance.tick_once()
+    action.tick_once()
+    node.blackboard.match_progress = 5
+    node.ros_interface.get_hole_result.return_value = NavigationResult.SUCCEEDED
+    action.tick_once()
+    stance.tick_once()
+    assert "spin_on" not in events

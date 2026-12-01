@@ -2,7 +2,7 @@
 纯几何计算工具：点/线段与洞矩形的相交判断。
 
 hole_detector 只使用 point_in_rect 判断机器人是否在洞内，
-其余函数仅由离线测试使用。
+路线规划接口使用 find_tunnel_entry_side 检查完整穿洞并确定入口侧。
 """
 
 import math
@@ -16,7 +16,7 @@ _PROJECTION_FALLBACK_DISTANCE = 1.0
 def point_in_rect(x, y, x_min, x_max, y_min, y_max):
     return x_min <= x <= x_max and y_min <= y <= y_max
 
-# 
+# 计算线段位于矩形内的参数范围
 def segment_rect_interval(p0, p1, rect):
     x_min, x_max, y_min, y_max = rect
     x0, y0 = p0
@@ -24,10 +24,9 @@ def segment_rect_interval(p0, p1, rect):
     dx = x1 - x0
     dy = y1 - y0
 
-    # 通过进洞和出洞的进度来就算出入口的坐标
-
-    t0 = 0.0   # 进入隧洞时占全局规划的百分比
-    t1 = 1.0   # 离开隧洞时占全局规划的百分比
+    # 参数只表示当前线段的位置，0 为线段起点，1 为线段终点
+    t0 = 0.0
+    t1 = 1.0
 
     for p, q in (
         #以下是矩形的四条线
@@ -64,6 +63,115 @@ def segment_rect_entry(p0, p1, rect):
     if interval is None:
         return None
     return interval[0]
+
+
+# 根据完整穿洞路径确定本次入口侧
+def find_tunnel_entry_side(points, rect, tolerance=1e-6):
+    # 路径至少包含两个点，矩形边界和坐标必须有效
+    if len(points) < 2 or len(rect) != 4:
+        return None
+
+    if not math.isfinite(tolerance) or tolerance <= 0.0:
+        return None
+
+    if not all(math.isfinite(value) for value in rect):
+        return None
+
+    if not all(
+        len(point) == 2 and all(math.isfinite(value) for value in point)
+        for point in points
+    ):
+        return None
+
+    x_min, x_max, y_min, y_max = rect
+    if x_min >= x_max or y_min >= y_max:
+        return None
+
+    # 本次要求从洞外完整穿到另一侧，起点和终点不能在洞内或边界上
+    if point_in_rect(*points[0], *rect) or point_in_rect(*points[-1], *rect):
+        return None
+
+    def mouth_side(point):
+        # 当前洞沿 y 轴穿越，矩形左右边和角点不作为洞口
+        x, y = point
+
+        if not x_min + tolerance < x < x_max - tolerance:
+            return None
+
+        if abs(y - y_min) <= tolerance:
+            return "A"
+
+        if abs(y - y_max) <= tolerance:
+            return "B"
+
+        return None
+
+    # 保存路径进入和离开洞矩形的位置
+    entry_point = None
+    exit_point = None
+
+    # 用沿路径的距离判断洞内路段是否连续
+    path_distance = 0.0
+    last_inside_end = None
+
+    for p0, p1 in zip(points, points[1:]):
+        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+        length = math.hypot(dx, dy)
+        segment_start = path_distance
+        path_distance += length
+
+        # 重复路径点不参与穿越判断
+        if length <= _EPS:
+            continue
+
+        # 复用已有函数，计算当前线段与洞矩形的相交范围
+        interval = segment_rect_interval(p0, p1, rect)
+        if interval is None:
+            continue
+
+        t_enter, t_exit = interval
+        if t_exit <= t_enter:
+            continue
+
+        # 相交部分必须经过矩形内部，排除沿边界行驶或只碰角点
+        t_middle = (t_enter + t_exit) / 2.0
+        middle_x = p0[0] + t_middle * dx
+        middle_y = p0[1] + t_middle * dy
+
+        if not (x_min < middle_x < x_max and y_min < middle_y < y_max):
+            continue
+
+        inside_start = segment_start + t_enter * length
+        if last_inside_end is not None:
+            # 两段洞内路径之间夹着洞外路程，说明离洞后又重新进入
+            if inside_start - last_inside_end > tolerance:
+                return None
+
+        # 第一段洞内路径的起点，就是本次进入位置
+        if entry_point is None:
+            entry_point = (
+                p0[0] + t_enter * dx,
+                p0[1] + t_enter * dy,
+            )
+
+        # 持续更新，最终保留最后一段洞内路径的离开位置
+        exit_point = (
+            p0[0] + t_exit * dx,
+            p0[1] + t_exit * dy,
+        )
+        last_inside_end = segment_start + t_exit * length
+
+    if entry_point is None:
+        return None
+
+    # 只有 A 进 B 出或 B 进 A 出，才返回本次入口侧
+    entry_side = mouth_side(entry_point)
+    exit_side = mouth_side(exit_point)
+
+    if (entry_side, exit_side) in (("A", "B"), ("B", "A")):
+        return entry_side
+
+    return None
 
 
 def cumulative_lengths(points):

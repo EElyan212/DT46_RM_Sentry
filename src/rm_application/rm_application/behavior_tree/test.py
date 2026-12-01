@@ -45,6 +45,21 @@ from rm_application.behavior_tree.conditions import CanChase, CanChaseInsideCent
 
 
 
+def _mock_completed_tunnel(node):
+    # 原有任务选择和出洞后恢复测试，统一以前置过洞成功作为条件。
+    # 规划、洞前导航和姿态交接的实际顺序由 test_hole_entry.py 单独验证。
+    node.start_occupy_tunnel_plan.return_value = True
+    node.start_resupply_tunnel_plan.return_value = True
+    node.get_tunnel_plan_result.return_value = NavigationResult.SUCCEEDED
+    node.get_tunnel_entry_side.return_value = "A"
+    node.get_hole_entry_side.return_value = "A"
+    node.start_hole_entry.return_value = True
+    node.get_hole_entry_result.return_value = NavigationResult.SUCCEEDED
+    node.is_hole_spin_stop_sent.return_value = True
+    node.start_hole_pass.return_value = True
+    node.get_hole_result.return_value = NavigationResult.SUCCEEDED
+
+
 def _tactical_score_config(**changes):
     # 测试配置不依赖未确认的队友血量上限，默认全部不参与评分。
     config = {
@@ -439,6 +454,7 @@ def test_xml_patrol_recovery_uses_alternative_goal():
     node.start_patrol.side_effect = start
     node.stop_patrol.side_effect = lambda: setattr(navigation, "owner", None)
     xml_path = Path(__file__).resolve().parent / "tree" / "navigation_tree.xml"
+    _mock_completed_tunnel(node)
     root = load_behavior_tree(node, xml_path)
 
     # 恢复选点先拒绝不满足配置距离的点，再由原巡逻动作发送备用点。
@@ -540,6 +556,7 @@ def test_xml_occupy_recovery_uses_alternative_goals():
         node.stop_occupy.side_effect = interface.stop_occupy
         node.start_resupply.return_value = True
         node.get_resupply_result.return_value = NavigationResult.RUNNING
+        _mock_completed_tunnel(node)
         root = load_behavior_tree(node, xml_path)
         recovery = next(
             item for item in root.iterate()
@@ -688,6 +705,7 @@ def test_xml_resupply_recovery_uses_alternative_goals():
         node.stop_resupply.side_effect = interface.stop_resupply
         node.start_occupy.return_value = True
         node.get_occupy_result.return_value = NavigationResult.RUNNING
+        _mock_completed_tunnel(node)
         root = load_behavior_tree(node, xml_path)
         recovery = next(
             item for item in root.iterate()
@@ -885,6 +903,7 @@ def test_xml_navigation_arrival_refreshes_retry_budget():
         result = getattr(node, f"get_{owner}_result")
         start.return_value = True
         result.side_effect = [NavigationResult.FAILED, NavigationResult.SUCCEEDED]
+        _mock_completed_tunnel(node)
         root = load_behavior_tree(node, xml_path)
 
         # 第一次失败后恢复重试，第二次成功到达。
@@ -980,7 +999,9 @@ def test_xml_navigation_task_selection():
     node.stop_resupply.side_effect = lambda: stop("回血")
     node.get_resupply_result.return_value = NavigationResult.RUNNING
     node.start_spin.return_value = True
+    node.is_hole_in_progress.side_effect = lambda: blackboard.hole_in_progress
     xml_path = Path(__file__).resolve().parent / "tree" / "main_tree.xml"
+    _mock_completed_tunnel(node)
     root = load_behavior_tree(node, xml_path)
 
     def tick(expected_task, expected_status):
@@ -1139,6 +1160,7 @@ def _create_tactical_test_tree(
     node.start_resupply.return_value = True
     node.get_resupply_result.return_value = NavigationResult.RUNNING
     xml_path = Path(__file__).resolve().parent / "tree" / "navigation_tree.xml"
+    _mock_completed_tunnel(node)
     root = load_behavior_tree(node, xml_path)
     updates = [item for item in root.iterate()
                if isinstance(item, ShouldSwitchTacticalMode)]

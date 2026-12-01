@@ -5,7 +5,10 @@ from rm_application.behavior_tree.actions import (
     SetNavigationTask,
     SetPatrolRegion,
     ApplyTacticalMode,
+    PrepareTunnelRoute,
+    GoToHoleEntry,
     PassHole,
+    HoldSpinStopped,
     OccupyZone,
     GoResupply,
     ChaseEnemy,
@@ -15,6 +18,7 @@ from rm_application.behavior_tree.actions import (
     SpinChassis,
 )
 from rm_application.behavior_tree.conditions import (
+    IsHoleInProgress,
     ShouldSwitchTacticalMode,
     IsMatchStopped,
     IsMatchRunning,    
@@ -282,11 +286,74 @@ def create_node_registry(node):
             read_progress=lambda action: action.goal_reached_count,
         ),
 
-        # 仅注册完整过洞动作，后续再接入导航 XML 的执行流程
+        # 为占点任务准备过洞路径，并记录入口侧
+        "PrepareOccupyTunnelRoute": partial(
+            PrepareTunnelRoute,
+            start_tunnel_plan=node.start_occupy_tunnel_plan,
+            get_tunnel_plan_result=node.get_tunnel_plan_result,
+            get_tunnel_entry_side=node.get_tunnel_entry_side,
+            set_hole_entry_side=node.set_hole_entry_side,
+        ),
+
+        # 为回血任务准备过洞路径，并记录入口侧
+        "PrepareResupplyTunnelRoute": partial(
+            PrepareTunnelRoute,
+            start_tunnel_plan=node.start_resupply_tunnel_plan,
+            get_tunnel_plan_result=node.get_tunnel_plan_result,
+            get_tunnel_entry_side=node.get_tunnel_entry_side,
+            set_hole_entry_side=node.set_hole_entry_side,
+        ),
+
+        # 根据黑板记录的入口侧，前往对应交接点
+        "GoToHoleEntry": partial(
+            GoToHoleEntry,
+            start_hole_entry=lambda: node.start_hole_entry(
+                node.get_hole_entry_side()
+            ),
+            get_hole_entry_result=node.get_hole_entry_result,
+            stop_hole_entry=node.stop_hole_entry,
+            is_navigation_stopped=node.is_navigation_stopped,
+        ),
+
+        # 从 A 侧进入时，导航到 A 侧交接点
+        "GoToHoleEntryA": partial(
+            GoToHoleEntry,
+            start_hole_entry=lambda: node.start_hole_entry("A"),
+            get_hole_entry_result=node.get_hole_entry_result,
+            stop_hole_entry=node.stop_hole_entry,
+            is_navigation_stopped=node.is_navigation_stopped,
+        ),
+
+        # 从 B 侧进入时，导航到 B 侧交接点
+        "GoToHoleEntryB": partial(
+            GoToHoleEntry,
+            start_hole_entry=lambda: node.start_hole_entry("B"),
+            get_hole_entry_result=node.get_hole_entry_result,
+            stop_hole_entry=node.stop_hole_entry,
+            is_navigation_stopped=node.is_navigation_stopped,
+        ),
+
+        # 先完成姿态交接，再执行完整过洞
         "PassHole": partial(
             PassHole,
+            prepare_hole_pass=node.prepare_hole_pass,
+            is_hole_spin_stop_sent=node.is_hole_spin_stop_sent,
             start_hole_pass=node.start_hole_pass,
             get_hole_result=node.get_hole_result,
+            finish_hole_pass=node.finish_hole_pass,
+        ),
+
+        # 姿态树读取过洞标记
+        "IsHoleInProgress": partial(
+            IsHoleInProgress,
+            is_hole_in_progress=node.is_hole_in_progress,
+        ),
+
+        # 姿态树负责关闭并保持小陀螺停止
+        "HoldSpinStopped": partial(
+            HoldSpinStopped,
+            stop_spin_for_hole=node.stop_spin_for_hole,
+            is_hole_spin_stop_sent=node.is_hole_spin_stop_sent,
         ),
 
         # 正常占点动作，恢复流程交给 XML 中的父节点管理

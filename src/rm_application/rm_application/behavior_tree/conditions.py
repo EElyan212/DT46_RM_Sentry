@@ -4,6 +4,23 @@ import py_trees
 from py_trees.ports import BehaviourWithPorts
 from rm_application.behavior_tree.nav_zone import NavigationTask, TacticalMode
 
+
+# 判断当前是否处于过洞交接和执行期间
+class IsHoleInProgress(BehaviourWithPorts):
+    INPUT_PORTS = {}
+    OUTPUT_PORTS = {}
+
+    def __init__(self, name, is_hole_in_progress, **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.is_hole_in_progress = is_hole_in_progress
+
+    def update(self):
+        if self.is_hole_in_progress():
+            return py_trees.common.Status.SUCCESS
+
+        return py_trees.common.Status.FAILURE
+
+
 # 判断共享黑板中的战术模式是否为指定模式
 class IsTacticalMode(BehaviourWithPorts):
     # 通过 Python 回调读取战术模式，不使用 XML 数据端口
